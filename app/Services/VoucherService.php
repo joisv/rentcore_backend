@@ -12,16 +12,54 @@ use Illuminate\Validation\ValidationException;
 class VoucherService
 {
     /**
-     * Validate a voucher for redemption at checkout.
-     * Enforces active state, date range, affiliate scope, and minimum transaction amount.
+     * Validate a voucher for redemption at checkout or rental extension.
+     * Enforces business scope, active state, date range, affiliate scope, quota, and minimum transaction amount.
      */
-    public function validateVoucher(string $code, float $subtotal, ?int $customerId = null, ?int $affiliateId = null): array
-    {
-        $voucher = Voucher::where('code', trim($code))->first();
+    public function validateVoucher(
+        ?string $code,
+        float $subtotal,
+        ?int $customerId = null,
+        ?int $affiliateId = null,
+        ?int $businessId = null,
+        ?int $voucherId = null,
+        bool $lockForUpdate = false
+    ): array {
+        $tenantContext = app(\App\Tenancy\TenantContext::class);
+        $resolvedBusinessId = $businessId ?? $tenantContext->getBusinessId();
+
+        $query = Voucher::withoutGlobalScopes();
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
+        }
+
+        if ($voucherId !== null) {
+            $query->where('id', $voucherId);
+            if (!empty($code)) {
+                $query->whereRaw('UPPER(code) = ?', [strtoupper(trim($code))]);
+            }
+        } else {
+            $cleanCode = strtoupper(trim((string) $code));
+            $query->whereRaw('UPPER(code) = ?', [$cleanCode]);
+        }
+
+        if ($resolvedBusinessId !== null) {
+            $query->where(function ($q) use ($resolvedBusinessId) {
+                $q->where('business_id', $resolvedBusinessId)
+                  ->orWhereNull('business_id');
+            });
+        }
+
+        $voucher = $query->first();
 
         if (!$voucher) {
             throw ValidationException::withMessages([
                 'voucher_code' => ['Kode voucher tidak ditemukan.'],
+            ]);
+        }
+
+        if ($resolvedBusinessId !== null && $voucher->business_id !== null && (int) $voucher->business_id !== (int) $resolvedBusinessId) {
+            throw ValidationException::withMessages([
+                'voucher_code' => ['Kode voucher tidak berlaku untuk bisnis ini.'],
             ]);
         }
 
@@ -32,32 +70,32 @@ class VoucherService
         }
 
         $now = Carbon::now();
-        if ($now->lt($voucher->start_at)) {
+        if ($voucher->start_at && $now->lt($voucher->start_at)) {
             throw ValidationException::withMessages([
                 'voucher_code' => ['Periode promo voucher belum dimulai (mulai: ' . $voucher->start_at->format('d/m/Y') . ').'],
             ]);
         }
 
-        if ($now->gt($voucher->end_at)) {
+        if ($voucher->end_at && $now->gt($voucher->end_at)) {
             throw ValidationException::withMessages([
                 'voucher_code' => ['Voucher telah kedaluwarsa pada ' . $voucher->end_at->format('d/m/Y H:i') . '.'],
             ]);
         }
 
         // Branch exclusivity check
-        if ($voucher->affiliate_id && $affiliateId && $voucher->affiliate_id !== $affiliateId) {
+        if ($voucher->affiliate_id && $affiliateId && (int) $voucher->affiliate_id !== (int) $affiliateId) {
             throw ValidationException::withMessages([
                 'voucher_code' => ['Voucher ini hanya berlaku khusus di cabang ' . ($voucher->affiliate->name ?? 'lain') . '.'],
             ]);
         }
 
         // Minimum Transaction Amount Threshold Guard
-        if ($subtotal < (float)$voucher->min_transaction_amount) {
+        if ($subtotal < (float) $voucher->min_transaction_amount) {
             throw ValidationException::withMessages([
                 'voucher_code' => [
-                    'Total transaksi sewa (Rp ' . number_format($subtotal, 0, ',', '.') . 
-                    ') belum mencapai batas minimal belanja voucher (Rp ' . 
-                    number_format((float)$voucher->min_transaction_amount, 0, ',', '.') . ').'
+                    'Total transaksi sewa (Rp ' . number_format($subtotal, 0, ',', '.') .
+                    ') belum mencapai batas minimal belanja voucher (Rp ' .
+                    number_format((float) $voucher->min_transaction_amount, 0, ',', '.') . ').'
                 ],
             ]);
         }
@@ -70,7 +108,7 @@ class VoucherService
         }
 
         // Per-customer usage limit check
-        if ($customerId) {
+        if ($customerId && $voucher->usage_limit_per_customer) {
             $customerUsages = VoucherUsage::where('voucher_id', $voucher->id)
                 ->where('customer_id', $customerId)
                 ->count();
@@ -82,24 +120,41 @@ class VoucherService
             }
         }
 
-        // Calculate discount percentage
-        $nominalDiscount = $subtotal * ((float)$voucher->discount_percentage / 100);
+        // Calculate discount (supports both percentage and fixed nominal vouchers)
+        $isFixed = strtolower((string) ($voucher->discount_type ?? '')) === 'fixed'
+            || (((float) ($voucher->discount_amount ?? $voucher->discount_value ?? 0) > 0)
+                && (float) ($voucher->discount_percentage ?? 0) <= 0);
 
-        // Apply discount cap if set
-        if ($voucher->max_discount_cap && $nominalDiscount > (float)$voucher->max_discount_cap) {
-            $nominalDiscount = (float)$voucher->max_discount_cap;
+        if ($isFixed) {
+            $fixedBase = (float) ($voucher->discount_amount ?? $voucher->discount_value ?? 0);
+            if ($fixedBase <= 0 && (float) ($voucher->discount_percentage ?? 0) > 0) {
+                $fixedBase = (float) $voucher->discount_percentage;
+            }
+            $nominalDiscount = $fixedBase;
+        } else {
+            $pct = (float) ($voucher->discount_percentage ?: ($voucher->discount_value ?? 0));
+            $nominalDiscount = $subtotal * ($pct / 100.0);
+
+            // Apply discount cap if set
+            if ($voucher->max_discount_cap !== null && (float) $voucher->max_discount_cap > 0 && $nominalDiscount > (float) $voucher->max_discount_cap) {
+                $nominalDiscount = (float) $voucher->max_discount_cap;
+            }
         }
 
-        $finalPayable = max(0, $subtotal - $nominalDiscount);
+        // Cap discount at subtotal so net payable is never negative
+        $nominalDiscount = min($subtotal, max(0.0, round($nominalDiscount, 2)));
+        $finalPayable = max(0.0, round($subtotal - $nominalDiscount, 2));
 
         return [
             'valid' => true,
             'voucher_id' => $voucher->id,
             'code' => $voucher->code,
             'name' => $voucher->name,
-            'discount_percentage' => (float)$voucher->discount_percentage,
-            'min_transaction_amount' => (float)$voucher->min_transaction_amount,
+            'discount_type' => $isFixed ? 'fixed' : 'percentage',
+            'discount_percentage' => (float) $voucher->discount_percentage,
+            'min_transaction_amount' => (float) $voucher->min_transaction_amount,
             'calculated_discount' => round($nominalDiscount, 2),
+            'discount_amount' => round($nominalDiscount, 2),
             'final_payable' => round($finalPayable, 2),
         ];
     }

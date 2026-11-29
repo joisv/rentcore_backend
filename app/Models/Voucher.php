@@ -18,9 +18,14 @@ class Voucher extends Model
         'code',
         'name',
         'description',
+        'discount_type',
+        'discount_value',
+        'discount_amount',
         'discount_percentage',
         'max_discount_cap',
+        'max_discount',
         'min_transaction_amount',
+        'min_transaction',
         'barcode_type',
         'start_at',
         'end_at',
@@ -32,6 +37,8 @@ class Voucher extends Model
     ];
 
     protected $casts = [
+        'discount_value' => 'float',
+        'discount_amount' => 'float',
         'discount_percentage' => 'float',
         'max_discount_cap' => 'float',
         'min_transaction_amount' => 'float',
@@ -46,6 +53,25 @@ class Voucher extends Model
     protected static function booted(): void
     {
         static::addGlobalScope(new \App\Scopes\TenantScope);
+
+        static::creating(function (Voucher $voucher) {
+            if ($voucher->discount_percentage === null) {
+                $voucher->discount_percentage = ($voucher->discount_type === 'percentage' && $voucher->discount_value !== null)
+                    ? (float) $voucher->discount_value
+                    : 0.00;
+            }
+            if (empty($voucher->discount_type)) {
+                $voucher->discount_type = ((float) ($voucher->discount_amount ?? 0) > 0 && (float) $voucher->discount_percentage <= 0)
+                    ? 'fixed'
+                    : 'percentage';
+            }
+            if ($voucher->start_at === null) {
+                $voucher->start_at = now()->subDay();
+            }
+            if ($voucher->end_at === null) {
+                $voucher->end_at = now()->addMonth();
+            }
+        });
     }
 
     public function business(): BelongsTo
@@ -66,6 +92,26 @@ class Voucher extends Model
     public function usages(): HasMany
     {
         return $this->hasMany(VoucherUsage::class);
+    }
+
+    public function setMinTransactionAttribute($value): void
+    {
+        $this->attributes['min_transaction_amount'] = $value;
+    }
+
+    public function getMinTransactionAttribute(): float
+    {
+        return (float) ($this->attributes['min_transaction_amount'] ?? 0);
+    }
+
+    public function setMaxDiscountAttribute($value): void
+    {
+        $this->attributes['max_discount_cap'] = $value;
+    }
+
+    public function getMaxDiscountAttribute(): ?float
+    {
+        return isset($this->attributes['max_discount_cap']) ? (float) $this->attributes['max_discount_cap'] : null;
     }
 
     public function scopeActive(Builder $query): Builder

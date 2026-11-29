@@ -147,7 +147,7 @@
             <p class="meta">Terakhir diperbarui: {{ $lastUpdated }} &bull; Berlaku untuk aplikasi mobile &amp; layanan {{ $appName }}</p>
 
             <p>
-                <strong>SewaKasir</strong> adalah platform SaaS (Software-as-a-Service) manajemen operasional penyewaan perangkat dan Point-of-Sale (POS) multi-tenant yang membantu pemilik usaha serta staf cabang mengelola inventaris unit, booking sewa, kasir, dan laporan keuangan. Kebijakan Privasi ini menjelaskan bagaimana kami mengumpulkan, menggunakan, melindungi, dan mengelola data Anda.
+                <strong>SewaKasir</strong> (Sistem Kasir &amp; Pencatatan Semua Bisnis Sewa) adalah platform SaaS (Software-as-a-Service) Point-of-Sale (POS) dan manajemen inventaris multi-tenant untuk segala jenis usaha penyewaan (kamera, kendaraan, perlengkapan outdoor/camping, alat pesta &amp; event, konsol, pakaian &amp; kostum, perlengkapan bayi, hingga elektronik) yang membantu pemilik usaha serta staf cabang mengelola inventaris unit, booking sewa, kasir, dan laporan keuangan. Kebijakan Privasi ini menjelaskan bagaimana kami mengumpulkan, menggunakan, melindungi, dan mengelola data Anda.
             </p>
 
             <h2>1. Data yang Kami Kumpulkan</h2>

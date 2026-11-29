@@ -26,6 +26,11 @@ class PaymentTransaction extends Model
         'status',
         'direction',
         'amount',
+        'voucher_id',
+        'voucher_code',
+        'extension_subtotal',
+        'discount_amount',
+        'net_extension_amount',
         'cash_received',
         'cash_change',
         'notes',
@@ -36,6 +41,10 @@ class PaymentTransaction extends Model
 
     protected $casts = [
         'amount' => 'decimal:2',
+        'voucher_id' => 'integer',
+        'extension_subtotal' => 'decimal:2',
+        'discount_amount' => 'decimal:2',
+        'net_extension_amount' => 'decimal:2',
         'cash_received' => 'decimal:2',
         'cash_change' => 'decimal:2',
         'transacted_at' => 'datetime',

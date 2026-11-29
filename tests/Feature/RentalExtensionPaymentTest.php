@@ -9,11 +9,13 @@ use App\Models\AssetModel;
 use App\Models\Booking;
 use App\Models\Business;
 use App\Models\BusinessMember;
+use App\Models\CashDrawerShift;
 use App\Models\Customer;
 use App\Models\PaymentMethod;
 use App\Models\PaymentTransaction;
 use App\Models\PricingTier;
 use App\Models\User;
+use App\Models\Voucher;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
@@ -149,6 +151,16 @@ class RentalExtensionPaymentTest extends TestCase
             'unit_price' => 300000.00,
         ]);
 
+        CashDrawerShift::create([
+            'business_id' => $this->business->id,
+            'branch_id' => $this->branch->id,
+            'opened_by' => $this->cashier->id,
+            'shift_number' => 'SHF-EXT-TEST-01',
+            'opening_cash_float' => 500000.00,
+            'status' => 'open',
+            'opened_at' => $startAt,
+        ]);
+
         PaymentTransaction::create([
             'business_id' => $this->business->id,
             'transaction_code' => 'TX-INIT-001',
@@ -256,5 +268,46 @@ class RentalExtensionPaymentTest extends TestCase
         $summaryResp->assertStatus(200)
             ->assertJsonPath('data.breakdown_by_type.extension.total', 120000)
             ->assertJsonPath('data.breakdown_by_type.extension.count', 1);
+    }
+
+    public function test_extend_endpoint_supports_voucher_code_and_persists_atomic_accounting(): void
+    {
+        $token = $this->cashier->createToken('test')->plainTextToken;
+
+        $voucher = Voucher::create([
+            'business_id' => $this->business->id,
+            'code' => 'EXT25PCT',
+            'name' => 'Diskon Perpanjangan 25%',
+            'discount_percentage' => 25.00,
+            'max_discount_cap' => 50000.00,
+            'min_transaction_amount' => 100000.00,
+            'start_at' => Carbon::now()->subDay(),
+            'end_at' => Carbon::now()->addMonth(),
+            'created_by' => $this->cashier->id,
+            'is_active' => true,
+        ]);
+
+        // Extend 6 hours @ 20,000 = 120,000 extension_subtotal
+        // 25% discount = 30,000 -> net_extension_amount = 90,000
+        $response = $this->withHeader('Authorization', "Bearer {$token}")
+            ->withHeader('X-Business-Id', (string)$this->business->id)
+            ->postJson("/api/v1/bookings/{$this->booking->id}/extend", [
+                'additional_hours' => 6,
+                'voucher_code' => 'EXT25PCT',
+                'payment_method_id' => $this->cashMethod->id,
+                'cash_received' => 100000.00,
+            ]);
+
+        $response->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.voucher_id', $voucher->id)
+            ->assertJsonPath('data.voucher_code', 'EXT25PCT')
+            ->assertJsonPath('data.extension_subtotal', 120000)
+            ->assertJsonPath('data.discount_amount', 30000)
+            ->assertJsonPath('data.net_extension_amount', 90000)
+            ->assertJsonPath('data.payment.amount', '90000.00')
+            ->assertJsonPath('data.payment.cash_change', '10000.00');
+
+        $this->assertEquals(1, $voucher->fresh()->usage_count);
     }
 }

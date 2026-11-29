@@ -348,17 +348,25 @@ class ExchangeService
                     'memproses pembayaran selisih tukar unit di meja kasir'
                 );
 
-                if ($isCash && isset($data['cash_received']) && (float)$data['cash_received'] < $payableDifferential) {
+                $rawCashInput = $data['cash_received'] ?? $data['paid_amount'] ?? $data['amount_paid'] ?? null;
+
+                if ($isCash && $rawCashInput !== null && (float)$rawCashInput < $payableDifferential) {
                     throw ValidationException::withMessages([
                         'cash_received' => [
-                            'Jumlah uang tunai yang diterima (Rp ' . number_format((float)$data['cash_received'], 0, ',', '.') . 
+                            'Jumlah uang tunai yang diterima (Rp ' . number_format((float)$rawCashInput, 0, ',', '.') . 
                             ') kurang dari total selisih biaya (Rp ' . number_format($payableDifferential, 0, ',', '.') . ').'
                         ],
                     ]);
                 }
 
-                $cashReceived = $isCash ? (float)($data['cash_received'] ?? $payableDifferential) : $payableDifferential;
+                $cashReceived = $isCash
+                    ? (float)($rawCashInput ?? $payableDifferential)
+                    : (float)($data['paid_amount'] ?? $data['amount_paid'] ?? $payableDifferential);
                 $cashChange = $isCash ? max(0, $cashReceived - $payableDifferential) : 0.00;
+                $externalReference = $data['payment_reference'] ?? $data['external_reference'] ?? null;
+                $customNotes = !empty($data['notes'])
+                    ? (string)$data['notes']
+                    : ('Pelunasan selisih upgrade tukar unit dari ' . ($oldModel->name ?? 'Unit Lama') . ' ke ' . ($newModel->name ?? 'Unit Baru'));
 
                 $datePrefix = Carbon::now()->format('ymd');
                 $countToday = PaymentTransaction::withoutGlobalScopes()
@@ -370,9 +378,10 @@ class ExchangeService
                 $paymentTx = PaymentTransaction::create([
                     'business_id' => $booking->business_id,
                     'branch_id' => $booking->affiliate_id,
-                    'shift_id' => $activeShift->id,
+                    'shift_id' => $activeShift?->id,
                     'transaction_code' => $txCode,
                     'receipt_number' => $receiptNumber,
+                    'external_reference' => $externalReference,
                     'booking_id' => $booking->id,
                     'payment_method_id' => $paymentMethod->id,
                     'processed_by' => $cashier->id,
@@ -383,7 +392,7 @@ class ExchangeService
                     'cash_received' => $cashReceived,
                     'cash_change' => $cashChange,
                     'idempotency_key' => $data['idempotency_key'] ?? (string)Str::uuid(),
-                    'notes' => 'Pelunasan selisih upgrade tukar unit dari ' . ($oldModel->name ?? 'Unit Lama') . ' ke ' . ($newModel->name ?? 'Unit Baru'),
+                    'notes' => $customNotes,
                     'transacted_at' => Carbon::now(),
                 ]);
 
@@ -392,13 +401,17 @@ class ExchangeService
                 $booking->recalculateFinancials();
             }
 
+            $normalizedIssueCategory = RentalUnitExchange::normalizeIssueCategory(
+                $data['reported_issue_category'] ?? 'other'
+            );
+
             // 10. Update Old Asset -> 'maintenance' (Quarantine Defect)
             $oldDisposition = $data['old_asset_disposition'] ?? 'maintenance';
             $oldGrade = $data['old_unit_condition_grade'] ?? 'B';
             $oldAsset->update([
                 'status' => $oldDisposition,
                 'condition_grade' => $oldGrade,
-                'notes' => 'Karantina kendala tukar unit [' . Carbon::now()->format('d/m/Y H:i') . ']: ' . ($data['reported_issue_category'] ?? 'hardware') . ' - ' . ($data['customer_complaint'] ?? ''),
+                'notes' => 'Karantina kendala tukar unit [' . Carbon::now()->format('d/m/Y H:i') . ']: ' . $normalizedIssueCategory . ' - ' . ($data['customer_complaint'] ?? ''),
             ]);
 
             // 11. Update New Asset -> 'rented'
@@ -430,7 +443,7 @@ class ExchangeService
                 'booking_id' => $booking->id,
                 'old_asset_id' => $oldAsset->id,
                 'new_asset_id' => $newAsset->id,
-                'reported_issue_category' => $data['reported_issue_category'],
+                'reported_issue_category' => $normalizedIssueCategory,
                 'customer_complaint' => $data['customer_complaint'],
                 'staff_diagnosis' => $data['staff_diagnosis'] ?? null,
                 'old_unit_condition_grade' => $oldGrade,
@@ -459,7 +472,7 @@ class ExchangeService
                     'old_model' => $oldModel?->name,
                     'new_asset_code' => $newAsset->asset_code,
                     'new_model' => $newModel?->name,
-                    'issue_category' => $data['reported_issue_category'],
+                    'issue_category' => $normalizedIssueCategory,
                     'complaint' => $data['customer_complaint'],
                     'price_differential' => $payableDifferential,
                     'fee_waived' => $isFeeWaived,
@@ -502,6 +515,7 @@ class ExchangeService
                     'old_asset_code' => $oldAsset->asset_code,
                     'old_asset_serial' => $oldAsset->serial_number,
                     'reported_issue' => $data['customer_complaint'],
+                    'reported_issue_category' => $normalizedIssueCategory,
                     'new_asset_name' => $newModel?->name,
                     'new_asset_code' => $newAsset->asset_code,
                     'new_asset_serial' => $newAsset->serial_number,
@@ -509,7 +523,9 @@ class ExchangeService
                     'old_unit_rate' => $oldUnitRate,
                     'new_unit_rate' => $newUnitRate,
                     'price_differential' => $payableDifferential,
+                    'amount_paid' => $payableDifferential,
                     'payment_method' => PaymentMethod::normalizeDisplayName($paymentTx?->paymentMethod, 'Tanpa Biaya (Setara)'),
+                    'payment_reference' => $paymentTx?->external_reference,
                     'cash_received' => $paymentTx?->cash_received ?? 0.0,
                     'cash_change' => $paymentTx?->cash_change ?? 0.0,
                     'exchanged_at' => Carbon::now()->format('d M Y, H:i'),

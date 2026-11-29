@@ -104,6 +104,8 @@ class BusinessController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        $allowedPresetsRule = 'nullable|string|in:' . implode(',', BusinessPresetService::allowedPresetKeys());
+
         $validated = $request->validate([
             'name' => 'required|string|max:150',
             'phone' => 'nullable|string|max:30',
@@ -111,7 +113,9 @@ class BusinessController extends Controller
             'address' => 'nullable|string',
             'city' => 'nullable|string|max:100',
             'currency' => 'nullable|string|max:10',
-            'niche_preset' => 'nullable|string|in:iphone_gadget,playstation_console,camera_lens,custom',
+            'niche_preset' => $allowedPresetsRule,
+            'preset' => $allowedPresetsRule,
+            'business_type' => $allowedPresetsRule,
             'business_categories' => 'nullable|array',
             'business_categories.*' => 'string|max:50',
             'branch_structure' => 'nullable|string|in:single_location,multi_branch,single_scalable',
@@ -121,7 +125,11 @@ class BusinessController extends Controller
         ]);
 
         $user = $request->user();
-        $nichePreset = $validated['niche_preset'] ?? null;
+        $rawPreset = $validated['niche_preset']
+            ?? $validated['preset']
+            ?? $validated['business_type']
+            ?? null;
+        $nichePreset = BusinessPresetService::normalizePresetKey($rawPreset) ?? $rawPreset;
         $resolvedCategories = BusinessPresetService::resolveBusinessCategories(
             $nichePreset,
             $validated['business_categories'] ?? null

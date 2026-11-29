@@ -24,15 +24,7 @@ return new class extends Migration
             $table->foreignId('new_asset_id')->constrained('assets')->restrictOnDelete();
 
             // Diagnostic & Reason
-            $table->enum('reported_issue_category', [
-                'camera',
-                'screen',
-                'battery',
-                'network',
-                'audio',
-                'system',
-                'other',
-            ]);
+            $table->string('reported_issue_category', 64);
             $table->text('customer_complaint');
             $table->text('staff_diagnosis')->nullable();
             $table->enum('old_unit_condition_grade', ['A', 'B', 'C'])->default('B');

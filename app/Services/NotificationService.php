@@ -712,6 +712,78 @@ class NotificationService
     }
 
     /**
+     * Triggered when a non-owner branch member submits a bulk import of physical units
+     * under `require_owner_approval` policy. Sends a single summary notification to Owners.
+     */
+    public function notifyBulkUnitApprovalRequested(
+        int $businessId,
+        ?int $affiliateId,
+        User $staff,
+        int $unitsCount,
+        int $modelsCount,
+        array $sampleAssetCodes = [],
+        ?int $primaryAssetId = null
+    ): array {
+        $business = Business::find($businessId);
+        if (!$business) {
+            return [];
+        }
+
+        $branch = $affiliateId
+            ? \App\Models\Affiliate::withoutGlobalScopes()->find($affiliateId)
+            : null;
+        $staffName = $staff->name ?? 'Staf';
+        $branchName = $branch?->name ?? 'Cabang';
+        $codesPreview = !empty($sampleAssetCodes)
+            ? ' (' . implode(', ', array_slice($sampleAssetCodes, 0, 3)) . ($unitsCount > 3 ? ', ...' : '') . ')'
+            : '';
+
+        $ownerUserIds = \App\Models\BusinessMember::where('business_id', $businessId)
+            ->where('is_active', true)
+            ->where('role', 'owner')
+            ->pluck('user_id')
+            ->all();
+
+        if ($business->owner_id) {
+            $ownerUserIds[] = $business->owner_id;
+        }
+
+        $recipientIds = array_values(array_unique(array_filter(
+            $ownerUserIds,
+            fn ($uid) => (string) $uid !== (string) $staff->id
+        )));
+
+        if (empty($recipientIds)) {
+            return [];
+        }
+
+        return $this->notifyUsers(
+            $businessId,
+            $affiliateId,
+            $recipientIds,
+            'inventory',
+            'unit_approval_requested',
+            'Pengajuan Impor Unit Cabang',
+            "{$staffName} di cabang {$branchName} mengajukan impor {$unitsCount} unit baru{$codesPreview} dan menunggu persetujuan Owner.",
+            '/inventory',
+            [
+                'business_id' => $businessId,
+                'asset_id' => $primaryAssetId,
+                'branch_id' => $affiliateId,
+                'branch_name' => $branchName,
+                'units_count' => $unitsCount,
+                'models_count' => $modelsCount,
+                'asset_codes' => array_slice($sampleAssetCodes, 0, 10),
+                'staff_id' => $staff->id,
+                'staff_name' => $staffName,
+                'status' => 'pending_approval',
+                'is_bulk' => true,
+                'target_route' => 'inventory',
+            ]
+        );
+    }
+
+    /**
      * Triggered when a non-owner branch member submits a new physical unit
      * under `require_owner_approval` policy. Notifies all active Owners of the business.
      */

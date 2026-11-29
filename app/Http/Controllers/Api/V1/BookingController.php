@@ -10,7 +10,10 @@ use App\Models\PaymentMethod;
 use App\Models\PaymentTransaction;
 use App\Models\PricingTier;
 use App\Models\RentalExtension;
+use App\Models\RentalUnitExchange;
 use App\Models\User;
+use App\Models\Voucher;
+use App\Models\VoucherUsage;
 use App\Services\AuditLogService;
 use App\Services\BookingAvailabilityService;
 use App\Services\BookingService;
@@ -21,6 +24,7 @@ use App\Services\ManagerPinVerificationService;
 use App\Services\PricingService;
 use App\Services\ReturnService;
 use App\Services\ShiftEnforcementService;
+use App\Services\VoucherService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -35,7 +39,8 @@ class BookingController extends Controller
         protected ExchangeService $exchangeService,
         protected PricingService $pricingService,
         protected BookingAvailabilityService $availabilityService,
-        protected LateFeeCalculatorService $lateFeeCalculator
+        protected LateFeeCalculatorService $lateFeeCalculator,
+        protected VoucherService $voucherService
     ) {}
 
     /**
@@ -523,9 +528,18 @@ class BookingController extends Controller
      */
     public function extend(Request $request, int $id): JsonResponse
     {
+        if (!$request->filled('additional_hours') && $request->filled('hours_delta')) {
+            $request->merge(['additional_hours' => $request->input('hours_delta')]);
+        }
+
         $request->validate([
-            'additional_hours' => 'required|integer|min:1|max:72',
+            'additional_hours' => 'required|integer|min:1|max:168',
             'additional_fee' => 'nullable|numeric|min:0',
+            'extension_subtotal' => 'nullable|numeric|min:0',
+            'voucher_code' => 'nullable|string|max:50',
+            'voucher_id' => 'nullable|integer',
+            'adjustment_type' => 'nullable|string|in:increase,decrease,extend,reduce',
+            'direction' => 'nullable|string|in:increase,decrease,extend,reduce',
             'payment_method_id' => 'nullable|integer|exists:payment_methods,id',
             'payment_method' => 'nullable|string|max:50',
             'payment_channel' => 'nullable|string|max:50',
@@ -534,6 +548,13 @@ class BookingController extends Controller
             'idempotency_key' => 'nullable|string|max:64',
         ]);
 
+        $rawDirection = strtolower((string) ($request->input('direction') ?? $request->input('adjustment_type') ?? 'extend'));
+        if (in_array($rawDirection, ['decrease', 'reduce'], true) && ($request->filled('voucher_code') || $request->filled('voucher_id'))) {
+            throw ValidationException::withMessages([
+                'voucher_code' => ['Voucher diskon hanya dapat digunakan untuk perpanjangan durasi sewa, bukan pengurangan durasi.'],
+            ]);
+        }
+
         $idempotencyKey = $request->idempotency_key ?? $request->header('X-Idempotency-Key');
         if ($idempotencyKey) {
             $existingTx = PaymentTransaction::where('booking_id', $id)
@@ -541,13 +562,20 @@ class BookingController extends Controller
                 ->first();
             if ($existingTx) {
                 $booking = Booking::with(['items.asset.model', 'extensions', 'payments.paymentMethod'])->findOrFail($id);
+                $latestExt = $booking->extensions()->latest()->first();
                 return response()->json([
                     'success' => true,
                     'message' => 'Permintaan perpanjangan sewa telah berhasil diproses sebelumnya (Idempotent).',
                     'data' => [
                         'booking' => $booking,
-                        'extension' => $booking->extensions()->latest()->first(),
+                        'extension' => $latestExt,
+                        'adjustment' => $latestExt,
                         'payment' => $existingTx,
+                        'voucher_id' => $latestExt?->voucher_id,
+                        'voucher_code' => $latestExt?->voucher_code,
+                        'extension_subtotal' => $latestExt?->extension_subtotal !== null ? (float) $latestExt->extension_subtotal : null,
+                        'discount_amount' => $latestExt?->discount_amount !== null ? (float) $latestExt->discount_amount : 0.0,
+                        'net_extension_amount' => $latestExt?->net_extension_amount !== null ? (float) $latestExt->net_extension_amount : null,
                         'is_idempotent' => true,
                     ],
                 ], 200);
@@ -555,6 +583,10 @@ class BookingController extends Controller
         }
 
         return DB::transaction(function () use ($request, $id, $idempotencyKey) {
+            $user = $request->user();
+            $tenantContext = app(\App\Tenancy\TenantContext::class);
+            $businessId = $tenantContext->getBusinessId() ?? $user?->current_business_id ?? $user?->business_id;
+
             $booking = Booking::with(['items.asset.model', 'affiliate'])
                 ->lockForUpdate()
                 ->findOrFail($id);
@@ -597,43 +629,83 @@ class BookingController extends Controller
             // Authoritative server-side price calculation from PricingTier
             $firstItem = $booking->active_item ?? $booking->items()->first();
             $modelId = $firstItem?->asset?->model_id;
-            $additionalFee = 0.0;
+            $serverFee = 0.0;
 
             if ($modelId) {
-                // Check if an exact active tier exists matching this duration
                 $exactTier = PricingTier::where('model_id', $modelId)
                     ->where('is_active', true)
                     ->where('duration_hours', $additionalHours)
                     ->first();
 
                 if ($exactTier) {
-                    $additionalFee = (float)$exactTier->price;
+                    $serverFee = (float)$exactTier->price;
                 } else {
-                    // Fallback to model's configured extension hourly rate
                     $anyTier = PricingTier::where('model_id', $modelId)
                         ->where('is_active', true)
                         ->where('extension_hourly_rate', '>', 0)
                         ->first();
                     $hourlyRate = $anyTier ? (float)$anyTier->extension_hourly_rate : 15000.00;
-                    $additionalFee = $additionalHours * $hourlyRate;
+                    $serverFee = $additionalHours * $hourlyRate;
                 }
             } else {
-                $additionalFee = $additionalHours * 15000.00;
+                $serverFee = $additionalHours * 15000.00;
             }
+
+            $extensionSubtotal = $request->filled('extension_subtotal')
+                ? (float) $request->input('extension_subtotal')
+                : ($request->filled('additional_fee') ? (float) $request->input('additional_fee') : $serverFee);
+            $extensionSubtotal = max(0.0, round($extensionSubtotal, 2));
+
+            $voucher = null;
+            $extensionDiscountAmount = 0.00;
+            if ($request->filled('voucher_code') || $request->filled('voucher_id')) {
+                $voucherResult = $this->voucherService->validateVoucher(
+                    $request->input('voucher_code'),
+                    $extensionSubtotal,
+                    $booking->customer_id ? (int) $booking->customer_id : null,
+                    $booking->affiliate_id ? (int) $booking->affiliate_id : null,
+                    $booking->business_id ? (int) $booking->business_id : ($businessId ? (int) $businessId : null),
+                    $request->filled('voucher_id') ? (int) $request->input('voucher_id') : null,
+                    true
+                );
+                $voucher = Voucher::withoutGlobalScopes()->lockForUpdate()->findOrFail($voucherResult['voucher_id']);
+                $extensionDiscountAmount = (float) $voucherResult['calculated_discount'];
+                $voucher->increment('usage_count');
+
+                if ($booking->customer_id) {
+                    VoucherUsage::create([
+                        'voucher_id' => $voucher->id,
+                        'booking_id' => $booking->id,
+                        'customer_id' => $booking->customer_id,
+                        'discount_amount' => $extensionDiscountAmount,
+                        'used_at' => Carbon::now(),
+                    ]);
+                }
+            }
+
+            $netExtensionAmount = max(0.0, round($extensionSubtotal - $extensionDiscountAmount, 2));
 
             $extension = RentalExtension::create([
                 'booking_id' => $booking->id,
                 'extended_by' => $request->user()->id,
+                'adjustment_type' => 'increase',
+                'hours_delta' => $additionalHours,
+                'fee_delta' => $netExtensionAmount,
                 'previous_end_at' => $previousEndAt,
                 'new_end_at' => $newEndAt,
                 'additional_hours' => $additionalHours,
-                'additional_fee' => $additionalFee,
+                'additional_fee' => $netExtensionAmount,
+                'voucher_id' => $voucher?->id,
+                'voucher_code' => $voucher?->code,
+                'extension_subtotal' => $extensionSubtotal,
+                'discount_amount' => $extensionDiscountAmount,
+                'net_extension_amount' => $netExtensionAmount,
             ]);
 
-            $newTotalBill = (float)$booking->total_bill + $additionalFee;
+            $newTotalBill = (float)$booking->total_bill + $netExtensionAmount;
             $paymentTx = null;
 
-            if ($request->filled('payment_method_id') || $request->filled('payment_method') || $request->filled('payment_channel')) {
+            if ($netExtensionAmount > 0 && ($request->filled('payment_method_id') || $request->filled('payment_method') || $request->filled('payment_channel'))) {
                 $paymentMethod = PaymentMethod::resolveFromInput(
                     $request->input('payment_method_id'),
                     $request->input('payment_method'),
@@ -664,18 +736,18 @@ class BookingController extends Controller
                 );
 
                 if ($isCash) {
-                    $cashReceived = (float)($request->cash_received ?? $additionalFee);
-                    if ($cashReceived < $additionalFee) {
+                    $cashReceived = (float)($request->cash_received ?? $netExtensionAmount);
+                    if ($cashReceived < $netExtensionAmount) {
                         throw ValidationException::withMessages([
                             'cash_received' => [
                                 'Jumlah uang tunai yang diterima (Rp ' . number_format($cashReceived, 0, ',', '.') . 
-                                ') kurang dari biaya perpanjangan (Rp ' . number_format($additionalFee, 0, ',', '.') . ').'
+                                ') kurang dari biaya perpanjangan (Rp ' . number_format($netExtensionAmount, 0, ',', '.') . ').'
                             ],
                         ]);
                     }
-                    $cashChange = max(0, $cashReceived - $additionalFee);
+                    $cashChange = max(0, $cashReceived - $netExtensionAmount);
                 } else {
-                    $cashReceived = $additionalFee;
+                    $cashReceived = $netExtensionAmount;
                     $cashChange = 0.00;
                 }
 
@@ -701,7 +773,13 @@ class BookingController extends Controller
                         'payment_method_id' => $paymentMethod->id,
                         'processed_by' => $request->user()->id,
                         'type' => 'extension',
-                        'amount' => $additionalFee,
+                        'direction' => 'inflow',
+                        'amount' => $netExtensionAmount,
+                        'voucher_id' => $voucher?->id,
+                        'voucher_code' => $voucher?->code,
+                        'extension_subtotal' => $extensionSubtotal,
+                        'discount_amount' => $extensionDiscountAmount,
+                        'net_extension_amount' => $netExtensionAmount,
                         'cash_received' => $cashReceived,
                         'cash_change' => $cashChange,
                         'notes' => $request->notes ?? "Pembayaran perpanjangan sewa {$additionalHours} jam",
@@ -719,6 +797,11 @@ class BookingController extends Controller
 
             $booking->end_at = $newEndAt;
             $booking->duration_hours = $booking->duration_hours + $additionalHours;
+            $booking->subtotal_amount = (float)$booking->subtotal_amount + $extensionSubtotal;
+            $booking->discount_amount = (float)$booking->discount_amount + $extensionDiscountAmount;
+            if ($voucher && !$booking->voucher_id) {
+                $booking->voucher_id = $voucher->id;
+            }
             $booking->total_bill = $newTotalBill;
             $booking->recalculateFinancials();
 
@@ -731,7 +814,11 @@ class BookingController extends Controller
                 [
                     'booking_code' => $booking->booking_code,
                     'additional_hours' => $additionalHours,
-                    'additional_fee' => $additionalFee,
+                    'extension_subtotal' => $extensionSubtotal,
+                    'discount_amount' => $extensionDiscountAmount,
+                    'net_extension_amount' => $netExtensionAmount,
+                    'voucher_code' => $voucher?->code,
+                    'additional_fee' => $netExtensionAmount,
                     'new_end_at' => $newEndAt->toDateTimeString(),
                     'payment_recorded' => $paymentTx !== null,
                 ],
@@ -748,7 +835,13 @@ class BookingController extends Controller
                 'data' => [
                     'booking' => $booking->fresh(['items.asset.model', 'extensions', 'payments.paymentMethod']),
                     'extension' => $extension,
+                    'adjustment' => $extension,
                     'payment' => $paymentTx,
+                    'voucher_id' => $voucher?->id,
+                    'voucher_code' => $voucher?->code,
+                    'extension_subtotal' => $extensionSubtotal,
+                    'discount_amount' => $extensionDiscountAmount,
+                    'net_extension_amount' => $netExtensionAmount,
                     'receipt_number' => $paymentTx?->receipt_number,
                 ],
             ]);
@@ -760,20 +853,43 @@ class BookingController extends Controller
      */
     public function adjustDuration(Request $request, int $id): JsonResponse
     {
+        if (!$request->filled('direction') && $request->filled('adjustment_type')) {
+            $request->merge(['direction' => $request->input('adjustment_type')]);
+        }
+        if (!$request->filled('hours_delta') && $request->filled('additional_hours')) {
+            $request->merge(['hours_delta' => $request->input('additional_hours')]);
+        }
+
         $validated = $request->validate([
             'booking_item_id' => 'nullable|integer|exists:booking_items,id',
             'hours_delta' => 'required|integer|min:1|max:168',
-            'direction' => 'required|string|in:increase,decrease',
+            'direction' => 'required|string|in:increase,decrease,extend,reduce',
+            'adjustment_type' => 'nullable|string|in:increase,decrease,extend,reduce',
+            'voucher_code' => 'nullable|string|max:50',
+            'voucher_id' => 'nullable|integer',
+            'extension_subtotal' => 'nullable|numeric|min:0',
             'manager_pin' => 'nullable|string',
             'payment_method_id' => 'nullable|integer|exists:payment_methods,id',
             'payment_method' => 'nullable|string|max:50',
             'payment_channel' => 'nullable|string|max:50',
             'cash_received' => 'nullable|numeric|min:0',
             'reason' => 'nullable|string|max:255',
+            'notes' => 'nullable|string|max:255',
             'current_end_at' => 'nullable|date',
             'additional_fee' => 'nullable|numeric|min:0',
             'idempotency_key' => 'nullable|string|max:64',
         ]);
+
+        $normalizedDirection = in_array(strtolower($validated['direction']), ['increase', 'extend'], true)
+            ? 'increase'
+            : 'decrease';
+        $validated['direction'] = $normalizedDirection;
+
+        if ($normalizedDirection === 'decrease' && ($request->filled('voucher_code') || $request->filled('voucher_id'))) {
+            throw ValidationException::withMessages([
+                'voucher_code' => ['Voucher diskon hanya dapat digunakan untuk perpanjangan durasi sewa, bukan pengurangan durasi.'],
+            ]);
+        }
 
         $idempotencyKey = $validated['idempotency_key'] ?? $request->header('X-Idempotency-Key');
         if (!empty($idempotencyKey)) {
@@ -782,13 +898,20 @@ class BookingController extends Controller
                 ->first();
             if ($existingTx) {
                 $existingBooking = Booking::with(['items.asset.model.category', 'extensions', 'payments.paymentMethod'])->findOrFail($id);
+                $latestAdj = $existingBooking->extensions()->latest('id')->first();
                 return response()->json([
                     'success' => true,
                     'message' => 'Penyesuaian durasi sewa telah diproses sebelumnya (Idempotent).',
                     'data' => [
                         'booking' => $existingBooking,
-                        'adjustment' => $existingBooking->extensions()->latest('id')->first(),
+                        'adjustment' => $latestAdj,
+                        'extension' => $latestAdj,
                         'payment' => $existingTx,
+                        'voucher_id' => $latestAdj?->voucher_id,
+                        'voucher_code' => $latestAdj?->voucher_code,
+                        'extension_subtotal' => $latestAdj?->extension_subtotal !== null ? (float) $latestAdj->extension_subtotal : null,
+                        'discount_amount' => $latestAdj?->discount_amount !== null ? (float) $latestAdj->discount_amount : 0.0,
+                        'net_extension_amount' => $latestAdj?->net_extension_amount !== null ? (float) $latestAdj->net_extension_amount : null,
                         'fee_delta' => (float)$existingTx->amount,
                         'new_end_at' => Carbon::parse($existingBooking->end_at)->toIso8601String(),
                         'is_idempotent' => true,
@@ -874,6 +997,7 @@ class BookingController extends Controller
             $targetModel = $targetItem->asset->model;
             $managerApprovedBy = null;
             $feeDelta = 0.00;
+            $hasVoucherInput = $request->filled('voucher_code') || $request->filled('voucher_id');
 
             if ($isTargetAddon) {
                 // --- TARGET: INDIVIDUAL ADD-ON ---
@@ -921,10 +1045,17 @@ class BookingController extends Controller
                 $oldPrice = (float)$targetItem->unit_price;
                 $serverPrice = $this->pricingService->calculateItemPriceForDuration($targetModel, $newAddonHours);
                 $serverDelta = $serverPrice - $oldPrice;
+                $standaloneAddonDelta = $this->pricingService->calculateItemPriceForDuration($targetModel, $hoursDelta);
 
-                if ($direction === 'increase' && $request->filled('additional_fee')) {
-                    $feeDelta = (float)$request->additional_fee;
-                    if (abs($feeDelta - $serverDelta) > 0.01) {
+                if ($direction === 'increase' && ($request->filled('extension_subtotal') || $request->filled('additional_fee'))) {
+                    $feeDelta = $request->filled('extension_subtotal')
+                        ? (float) $request->input('extension_subtotal')
+                        : (float) $request->input('additional_fee');
+                    if (
+                        !$hasVoucherInput &&
+                        abs($feeDelta - $serverDelta) > 0.01 &&
+                        abs($feeDelta - $standaloneAddonDelta) > 0.01
+                    ) {
                         $matchingManager = ManagerPinVerificationService::verify(
                             $user,
                             $validated['manager_pin'] ?? null,
@@ -1002,10 +1133,17 @@ class BookingController extends Controller
                 $oldPrimarySubtotal = (float)$booking->primary_subtotal;
                 $serverPrimarySubtotal = $this->pricingService->calculateItemPriceForDuration($targetModel, $newBookingHours);
                 $serverPrimaryDelta = $serverPrimarySubtotal - $oldPrimarySubtotal;
+                $standalonePrimaryDelta = $this->pricingService->calculateItemPriceForDuration($targetModel, $hoursDelta);
 
-                if ($direction === 'increase' && $request->filled('additional_fee')) {
-                    $feeDelta = (float)$request->additional_fee;
-                    if (abs($feeDelta - $serverPrimaryDelta) > 0.01) {
+                if ($direction === 'increase' && ($request->filled('extension_subtotal') || $request->filled('additional_fee'))) {
+                    $feeDelta = $request->filled('extension_subtotal')
+                        ? (float) $request->input('extension_subtotal')
+                        : (float) $request->input('additional_fee');
+                    if (
+                        !$hasVoucherInput &&
+                        abs($feeDelta - $serverPrimaryDelta) > 0.01 &&
+                        abs($feeDelta - $standalonePrimaryDelta) > 0.01
+                    ) {
                         $matchingManager = ManagerPinVerificationService::verify(
                             $user,
                             $validated['manager_pin'] ?? null,
@@ -1046,10 +1184,49 @@ class BookingController extends Controller
                 }
 
                 $newTotalSubtotal = (float)$booking->primary_subtotal + (float)$booking->addon_subtotal;
-                if (!($direction === 'increase' && $request->filled('additional_fee'))) {
+                if (!($direction === 'increase' && ($request->filled('extension_subtotal') || $request->filled('additional_fee')))) {
                     $feeDelta = $newTotalSubtotal - (float)$booking->subtotal_amount;
                 }
             }
+
+            // Extension Voucher Validation & Atomic Accounting (applies strictly to extension_subtotal)
+            $voucher = null;
+            $extensionSubtotal = $direction === 'increase' ? max(0.0, round($feeDelta, 2)) : null;
+            $extensionDiscountAmount = 0.00;
+            $netExtensionAmount = $direction === 'increase' ? $extensionSubtotal : null;
+
+            if ($direction === 'increase' && $hasVoucherInput) {
+                $voucherResult = $this->voucherService->validateVoucher(
+                    $request->input('voucher_code'),
+                    (float) $extensionSubtotal,
+                    $booking->customer_id ? (int) $booking->customer_id : null,
+                    $booking->affiliate_id ? (int) $booking->affiliate_id : null,
+                    $booking->business_id ? (int) $booking->business_id : ($businessId ? (int) $businessId : null),
+                    $request->filled('voucher_id') ? (int) $request->input('voucher_id') : null,
+                    true
+                );
+                $voucher = Voucher::withoutGlobalScopes()->lockForUpdate()->findOrFail($voucherResult['voucher_id']);
+                $extensionDiscountAmount = (float) $voucherResult['calculated_discount'];
+                $netExtensionAmount = max(0.0, round((float) $extensionSubtotal - $extensionDiscountAmount, 2));
+
+                $voucher->increment('usage_count');
+                if ($booking->customer_id) {
+                    VoucherUsage::create([
+                        'voucher_id' => $voucher->id,
+                        'booking_id' => $booking->id,
+                        'customer_id' => $booking->customer_id,
+                        'discount_amount' => $extensionDiscountAmount,
+                        'used_at' => Carbon::now(),
+                    ]);
+                }
+
+                $booking->discount_amount = (float) $booking->discount_amount + $extensionDiscountAmount;
+                if (!$booking->voucher_id) {
+                    $booking->voucher_id = $voucher->id;
+                }
+            }
+
+            $effectiveFeeDelta = $direction === 'increase' ? (float) $netExtensionAmount : $feeDelta;
 
             // Recalculate Subtotal & Total Bill
             $previousTotalBill = (float)$booking->total_bill;
@@ -1085,7 +1262,7 @@ class BookingController extends Controller
 
             $paymentTx = null;
 
-            if ($feeDelta > 0) {
+            if ($effectiveFeeDelta > 0) {
                 // Additional Payment Needed (Price Increased)
                 if ($request->filled('payment_method_id') || $request->filled('payment_method') || $request->filled('payment_channel')) {
                     $paymentMethod = PaymentMethod::resolveFromInput(
@@ -1118,15 +1295,15 @@ class BookingController extends Controller
                     );
 
                     if ($isCash) {
-                        $cashReceived = (float)($request->cash_received ?? $feeDelta);
-                        if ($cashReceived < $feeDelta) {
+                        $cashReceived = (float)($request->cash_received ?? $effectiveFeeDelta);
+                        if ($cashReceived < $effectiveFeeDelta) {
                             throw ValidationException::withMessages([
                                 'cash_received' => ['Uang tunai yang diterima kurang dari biaya penambahan durasi.'],
                             ]);
                         }
-                        $cashChange = max(0, $cashReceived - $feeDelta);
+                        $cashChange = max(0, $cashReceived - $effectiveFeeDelta);
                     } else {
-                        $cashReceived = $feeDelta;
+                        $cashReceived = $effectiveFeeDelta;
                         $cashChange = 0.00;
                     }
 
@@ -1152,14 +1329,19 @@ class BookingController extends Controller
                         'processed_by' => $user->id,
                         'type' => 'extension',
                         'direction' => 'inflow',
-                        'amount' => $feeDelta,
+                        'amount' => $effectiveFeeDelta,
+                        'voucher_id' => $voucher?->id,
+                        'voucher_code' => $voucher?->code,
+                        'extension_subtotal' => $extensionSubtotal,
+                        'discount_amount' => $extensionDiscountAmount,
+                        'net_extension_amount' => $netExtensionAmount,
                         'cash_received' => $cashReceived,
                         'cash_change' => $cashChange,
                         'notes' => $request->notes ?? "Pembayaran penambahan durasi {$hoursDelta} jam",
                         'transacted_at' => Carbon::now(),
                     ]);
                 }
-            } elseif ($feeDelta < 0) {
+            } elseif ($effectiveFeeDelta < 0) {
                 // Price Decreased -> Check if Overpayment / Refund is Produced
                 if ($alreadyPaidNet > $newTotalBill) {
                     $refundAmount = $alreadyPaidNet - $newTotalBill;
@@ -1230,13 +1412,18 @@ class BookingController extends Controller
                 'extended_by' => $user->id,
                 'adjustment_type' => $direction,
                 'hours_delta' => $signedDelta,
-                'fee_delta' => $feeDelta,
+                'fee_delta' => $effectiveFeeDelta,
                 'reason' => $validated['reason'] ?? null,
                 'manager_approved_by' => $managerApprovedBy,
                 'previous_end_at' => $previousEndAt,
                 'new_end_at' => $newEndAt,
                 'additional_hours' => abs($signedDelta),
-                'additional_fee' => max(0, $feeDelta),
+                'additional_fee' => max(0, $effectiveFeeDelta),
+                'voucher_id' => $voucher?->id,
+                'voucher_code' => $voucher?->code,
+                'extension_subtotal' => $extensionSubtotal,
+                'discount_amount' => $extensionDiscountAmount,
+                'net_extension_amount' => $netExtensionAmount,
             ]);
 
             // Immutable Audit Log
@@ -1250,7 +1437,11 @@ class BookingController extends Controller
                     'target' => $isTargetAddon ? 'addon' : 'primary',
                     'item_name' => $targetModel->name,
                     'hours_delta' => $signedDelta,
-                    'fee_delta' => $feeDelta,
+                    'extension_subtotal' => $extensionSubtotal,
+                    'discount_amount' => $extensionDiscountAmount,
+                    'net_extension_amount' => $netExtensionAmount,
+                    'voucher_code' => $voucher?->code,
+                    'fee_delta' => $effectiveFeeDelta,
                     'new_total_bill' => $newTotalBill,
                     'new_end_at' => $newEndAt->toDateTimeString(),
                     'refund_issued' => $paymentTx?->type === 'refund',
@@ -1272,8 +1463,14 @@ class BookingController extends Controller
                 'data' => [
                     'booking' => $booking->fresh(['items.asset.model.category', 'extensions', 'payments.paymentMethod']),
                     'adjustment' => $extension,
+                    'extension' => $extension,
                     'payment' => $paymentTx,
-                    'fee_delta' => $feeDelta,
+                    'voucher_id' => $voucher?->id,
+                    'voucher_code' => $voucher?->code,
+                    'extension_subtotal' => $extensionSubtotal,
+                    'discount_amount' => $extensionDiscountAmount,
+                    'net_extension_amount' => $netExtensionAmount,
+                    'fee_delta' => $effectiveFeeDelta,
                     'new_end_at' => $newEndAt->toIso8601String(),
                 ],
             ]);
@@ -1368,7 +1565,15 @@ class BookingController extends Controller
         $request->validate([
             'old_asset_id' => 'required|integer|exists:assets,id',
             'new_asset_id' => 'required|integer|exists:assets,id',
-            'reported_issue_category' => 'required|in:camera,screen,battery,network,audio,system,other',
+            'reported_issue_category' => [
+                'required',
+                'string',
+                function (string $attribute, mixed $value, \Closure $fail): void {
+                    if (!RentalUnitExchange::isValidIssueCategory($value)) {
+                        $fail('The selected reported issue category is invalid.');
+                    }
+                },
+            ],
             'customer_complaint' => 'required|string',
             'staff_diagnosis' => 'nullable|string',
             'old_unit_condition_grade' => 'nullable|in:A,B,C',
@@ -1381,12 +1586,22 @@ class BookingController extends Controller
             'payment_method' => 'nullable|string|max:50',
             'payment_channel' => 'nullable|string|max:50',
             'cash_received' => 'nullable|numeric|min:0',
+            'paid_amount' => 'nullable|numeric|min:0',
+            'amount_paid' => 'nullable|numeric|min:0',
+            'payment_reference' => 'nullable|string|max:100',
+            'external_reference' => 'nullable|string|max:100',
+            'notes' => 'nullable|string|max:500',
             'idempotency_key' => 'nullable|string|max:64',
         ]);
 
         $booking = Booking::with(['items.asset.model', 'affiliate'])->findOrFail($id);
 
-        $result = $this->exchangeService->executeExchange($booking, $request->all(), $request->user());
+        $payload = $request->all();
+        $payload['reported_issue_category'] = RentalUnitExchange::normalizeIssueCategory(
+            $request->input('reported_issue_category')
+        );
+
+        $result = $this->exchangeService->executeExchange($booking, $payload, $request->user());
 
         return response()->json($result);
     }

@@ -48,6 +48,82 @@ class RentalUnitExchange extends Model
         'time_elapsed_hours',
     ];
 
+    /**
+     * Map of all accepted issue category inputs (canonical keys, display labels, short keys, and legacy gadget keys)
+     * to their normalized database representation.
+     *
+     * @return array<string, string>
+     */
+    public static function issueCategoryNormalizationMap(): array
+    {
+        return [
+            // Canonical universal keys
+            'function_performance' => 'function_performance',
+            'physical_body' => 'physical_body',
+            'accessories_completeness' => 'accessories_completeness',
+            'power_battery' => 'power_battery',
+            'wrong_type_size' => 'wrong_type_size',
+            'other' => 'other',
+
+            // Universal Indonesian display labels (case-folded)
+            'fungsi / performa' => 'function_performance',
+            'fisik / bodi' => 'physical_body',
+            'kelengkapan / aksesoris' => 'accessories_completeness',
+            'daya / baterai' => 'power_battery',
+            'salah tipe / ukuran' => 'wrong_type_size',
+            'lainnya' => 'other',
+
+            // Short universal aliases
+            'function' => 'function_performance',
+            'performance' => 'function_performance',
+            'physical' => 'physical_body',
+            'body' => 'physical_body',
+            'accessories' => 'accessories_completeness',
+            'completeness' => 'accessories_completeness',
+            'power' => 'power_battery',
+            'wrong_type' => 'wrong_type_size',
+            'wrong_size' => 'wrong_type_size',
+
+            // Legacy gadget keys & labels for backward compatibility
+            'camera' => 'camera',
+            'camera_lens' => 'camera_lens',
+            'kamera / lensa' => 'camera_lens',
+            'screen' => 'screen',
+            'screen_touch' => 'screen_touch',
+            'layar / sentuh' => 'screen_touch',
+            'battery' => 'battery',
+            'baterai / power' => 'power_battery',
+            'network' => 'network',
+            'signal_wifi' => 'signal_wifi',
+            'sinyal / wi-fi' => 'signal_wifi',
+            'audio' => 'audio',
+            'speaker_mic' => 'speaker_mic',
+            'speaker / mic' => 'speaker_mic',
+            'system' => 'system',
+            'system_os' => 'system_os',
+            'sistem / os' => 'system_os',
+        ];
+    }
+
+    public static function isValidIssueCategory(mixed $value): bool
+    {
+        if (!is_string($value)) {
+            return false;
+        }
+        $key = mb_strtolower(trim($value));
+        return array_key_exists($key, self::issueCategoryNormalizationMap());
+    }
+
+    public static function normalizeIssueCategory(?string $value): string
+    {
+        if ($value === null) {
+            return 'other';
+        }
+        $key = mb_strtolower(trim($value));
+        $map = self::issueCategoryNormalizationMap();
+        return $map[$key] ?? 'other';
+    }
+
     public function getExchangeReferenceAttribute(): string
     {
         return sprintf('EXC-%s-%04d', $this->created_at?->format('ymd') ?? date('ymd'), $this->id);

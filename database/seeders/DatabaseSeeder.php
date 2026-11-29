@@ -98,13 +98,27 @@ class DatabaseSeeder extends Seeder
         $ovoMethod     = PaymentMethod::firstOrCreate(['code' => 'OVO'], ['name' => 'OVO', 'is_active' => true]);
         $linkajaMethod = PaymentMethod::firstOrCreate(['code' => 'LINKAJA'], ['name' => 'LinkAja', 'is_active' => true]);
 
-        // 4. Asset Catalog (Categories & Models)
-        $smartphoneCat = AssetCategory::create([
-            'name' => 'Smartphones',
-            'slug' => 'smartphones',
-            'description' => 'Flagship & mid-range smartphones (Apple iPhone & Android)',
-            'is_active' => true,
-        ]);
+        // 4. Asset Catalog (Multi-Industry Starter Categories & Models)
+        foreach (\App\Services\BusinessPresetService::DEFAULT_STARTER_CATEGORIES as $starterCat) {
+            AssetCategory::firstOrCreate(
+                ['slug' => Str::slug($starterCat['name'])],
+                [
+                    'name' => $starterCat['name'],
+                    'description' => $starterCat['description'],
+                    'is_addon' => $starterCat['is_addon'],
+                    'is_active' => true,
+                ]
+            );
+        }
+
+        $smartphoneCat = AssetCategory::firstOrCreate(
+            ['slug' => 'smartphones'],
+            [
+                'name' => 'Smartphones',
+                'description' => 'Flagship & mid-range smartphones (Apple iPhone & Android)',
+                'is_active' => true,
+            ]
+        );
 
         $tabletCat = AssetCategory::create([
             'name' => 'Tablets',

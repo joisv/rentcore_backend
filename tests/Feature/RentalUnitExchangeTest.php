@@ -10,6 +10,7 @@ use App\Models\Booking;
 use App\Models\BookingItem;
 use App\Models\Business;
 use App\Models\BusinessMember;
+use App\Models\CashDrawerShift;
 use App\Models\Customer;
 use App\Models\PaymentMethod;
 use App\Models\PaymentTransaction;
@@ -99,6 +100,16 @@ class RentalUnitExchangeTest extends TestCase
             'code' => 'CASH',
             'name' => 'Tunai (Cash)',
             'is_active' => true,
+        ]);
+
+        CashDrawerShift::create([
+            'business_id' => $this->business->id,
+            'branch_id' => $this->branch->id,
+            'shift_number' => 'SHF-EXC-0001',
+            'opened_by' => $this->cashier->id,
+            'opened_at' => Carbon::now()->subHours(2),
+            'opening_cash_float' => 500000.00,
+            'status' => 'open',
         ]);
 
         $category = AssetCategory::create([
@@ -610,5 +621,118 @@ class RentalUnitExchangeTest extends TestCase
         // Defective quarantined unit must REMAIN in 'maintenance'
         $this->oldAsset->refresh();
         $this->assertEquals('maintenance', $this->oldAsset->status);
+    }
+
+    public function test_exchange_accepts_all_universal_issue_categories_and_display_labels_and_legacy_keys(): void
+    {
+        $testCases = [
+            ['input' => 'Fungsi / Performa', 'expected' => 'function_performance'],
+            ['input' => 'function_performance', 'expected' => 'function_performance'],
+            ['input' => 'Fisik / Bodi', 'expected' => 'physical_body'],
+            ['input' => 'physical_body', 'expected' => 'physical_body'],
+            ['input' => 'Kelengkapan / Aksesoris', 'expected' => 'accessories_completeness'],
+            ['input' => 'accessories_completeness', 'expected' => 'accessories_completeness'],
+            ['input' => 'Daya / Baterai', 'expected' => 'power_battery'],
+            ['input' => 'power_battery', 'expected' => 'power_battery'],
+            ['input' => 'Salah Tipe / Ukuran', 'expected' => 'wrong_type_size'],
+            ['input' => 'wrong_type_size', 'expected' => 'wrong_type_size'],
+            ['input' => 'Lainnya', 'expected' => 'other'],
+            ['input' => 'other', 'expected' => 'other'],
+            ['input' => 'camera_lens', 'expected' => 'camera_lens'],
+            ['input' => 'screen_touch', 'expected' => 'screen_touch'],
+            ['input' => 'signal_wifi', 'expected' => 'signal_wifi'],
+            ['input' => 'speaker_mic', 'expected' => 'speaker_mic'],
+            ['input' => 'system_os', 'expected' => 'system_os'],
+        ];
+
+        $currentActiveAsset = $this->oldAsset;
+
+        foreach ($testCases as $idx => $case) {
+            $replacementAsset = Asset::create([
+                'business_id' => $this->business->id,
+                'affiliate_id' => $this->branch->id,
+                'model_id' => $this->modelXr->id,
+                'asset_code' => sprintf('RC-UNIV-%03d', $idx + 1),
+                'serial_number' => sprintf('SN-UNIV-%03d', $idx + 1),
+                'status' => 'ready',
+                'condition_grade' => 'A',
+            ]);
+
+            $response = $this->actingAs($this->cashier, 'sanctum')
+                ->withHeaders([
+                    'X-Business-Id' => (string)$this->business->id,
+                    'X-Branch-Id' => (string)$this->branch->id,
+                ])
+                ->postJson("/api/v1/bookings/{$this->booking->id}/exchange", [
+                    'old_asset_id' => $currentActiveAsset->id,
+                    'new_asset_id' => $replacementAsset->id,
+                    'reported_issue_category' => $case['input'],
+                    'customer_complaint' => "Kendala pada kategori {$case['input']}",
+                    'old_unit_condition_grade' => 'B',
+                    'icloud_signout_verified' => true,
+                    'old_asset_disposition' => 'maintenance',
+                ]);
+
+            $response->assertStatus(200)
+                ->assertJsonPath('success', true)
+                ->assertJsonPath('exchange.reported_issue_category', $case['expected']);
+
+            $this->assertDatabaseHas('rental_unit_exchanges', [
+                'booking_id' => $this->booking->id,
+                'old_asset_id' => $currentActiveAsset->id,
+                'new_asset_id' => $replacementAsset->id,
+                'reported_issue_category' => $case['expected'],
+            ]);
+
+            $currentActiveAsset = $replacementAsset;
+        }
+    }
+
+    public function test_upgrade_exchange_from_payment_screen_records_surcharge_payment_details(): void
+    {
+        $qrisMethod = PaymentMethod::create([
+            'code' => 'QRIS',
+            'name' => 'QRIS',
+            'is_active' => true,
+        ]);
+
+        $payload = [
+            'old_asset_id' => $this->oldAsset->id,
+            'new_asset_id' => $this->newAssetUpgrade->id,
+            'reported_issue_category' => 'Fungsi / Performa',
+            'customer_complaint' => 'Ingin tukar ke unit dengan performa lebih tinggi',
+            'old_unit_condition_grade' => 'A',
+            'icloud_signout_verified' => true,
+            'old_asset_disposition' => 'maintenance',
+            'payment_method' => 'qris',
+            'payment_channel' => 'qris',
+            'paid_amount' => 30000.00,
+            'amount_paid' => 30000.00,
+            'payment_reference' => 'QRIS-REF-998811',
+            'notes' => 'Pelunasan via Payment Screen',
+        ];
+
+        $response = $this->actingAs($this->cashier, 'sanctum')
+            ->withHeaders([
+                'X-Business-Id' => (string)$this->business->id,
+                'X-Branch-Id' => (string)$this->branch->id,
+            ])
+            ->postJson("/api/v1/bookings/{$this->booking->id}/exchange", $payload);
+
+        $response->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('exchange.reported_issue_category', 'function_performance')
+            ->assertJsonPath('receipt_data.price_differential', 30000)
+            ->assertJsonPath('receipt_data.payment_reference', 'QRIS-REF-998811');
+
+        $this->assertDatabaseHas('payment_transactions', [
+            'booking_id' => $this->booking->id,
+            'payment_method_id' => $qrisMethod->id,
+            'type' => 'exchange',
+            'status' => 'completed',
+            'amount' => 30000.00,
+            'external_reference' => 'QRIS-REF-998811',
+            'notes' => 'Pelunasan via Payment Screen',
+        ]);
     }
 }

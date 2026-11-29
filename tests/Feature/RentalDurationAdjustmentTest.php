@@ -17,6 +17,7 @@ use App\Models\PaymentTransaction;
 use App\Models\PricingTier;
 use App\Models\RentalExtension;
 use App\Models\User;
+use App\Models\Voucher;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
@@ -601,5 +602,206 @@ class RentalDurationAdjustmentTest extends TestCase
         $booking->refresh();
         $this->assertEquals(180000.00, (float)$booking->total_bill);
         $this->assertEquals('paid', $booking->payment_status);
+    }
+
+    public function test_extend_booking_with_percentage_voucher_applies_only_to_extension_subtotal_and_increments_usage(): void
+    {
+        // Initial 24h booking: 150k primary + 30k addon = 180k paid
+        $booking = $this->createActiveBooking(24, 180000.00);
+        $booking->update([
+            'primary_subtotal' => 150000.00,
+            'addon_subtotal' => 30000.00,
+            'subtotal_amount' => 180000.00,
+            'total_bill' => 180000.00,
+        ]);
+        $booking->items()->where('item_type', 'primary')->update(['unit_price' => 150000.00]);
+        $booking->items()->where('item_type', 'addon')->update(['unit_price' => 30000.00]);
+
+        $voucher = Voucher::create([
+            'business_id' => $this->business->id,
+            'code' => 'EXT20PCT',
+            'name' => 'Diskon Perpanjangan 20%',
+            'discount_type' => 'percentage',
+            'discount_percentage' => 20.00,
+            'max_discount_cap' => 50000.00,
+            'min_transaction_amount' => 100000.00,
+            'start_at' => Carbon::now()->subDay(),
+            'end_at' => Carbon::now()->addMonth(),
+            'usage_limit_total' => 10,
+            'usage_limit_per_customer' => 3,
+            'created_by' => $this->owner->id,
+            'is_active' => true,
+        ]);
+
+        // Extending from 24h to 48h increases primary_subtotal from 150k to 280k => extension_subtotal = 130,000.
+        // 20% of 130,000 = 26,000 discount => net_extension_amount = 104,000.
+        $response = $this->requestAs($this->staff)->postJson("/api/v1/bookings/{$booking->id}/adjust-duration", [
+            'direction' => 'increase',
+            'hours_delta' => 24,
+            'voucher_code' => 'EXT20PCT',
+            'payment_method_id' => $this->cashMethod->id,
+            'cash_received' => 110000.00,
+        ]);
+
+        $response->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.voucher_id', $voucher->id)
+            ->assertJsonPath('data.voucher_code', 'EXT20PCT')
+            ->assertJsonPath('data.extension_subtotal', 130000)
+            ->assertJsonPath('data.discount_amount', 26000)
+            ->assertJsonPath('data.net_extension_amount', 104000);
+
+        $this->assertDatabaseHas('rental_extensions', [
+            'booking_id' => $booking->id,
+            'adjustment_type' => 'increase',
+            'voucher_id' => $voucher->id,
+            'voucher_code' => 'EXT20PCT',
+            'extension_subtotal' => 130000.00,
+            'discount_amount' => 26000.00,
+            'net_extension_amount' => 104000.00,
+        ]);
+
+        $this->assertDatabaseHas('payment_transactions', [
+            'booking_id' => $booking->id,
+            'type' => 'extension',
+            'voucher_id' => $voucher->id,
+            'voucher_code' => 'EXT20PCT',
+            'extension_subtotal' => 130000.00,
+            'discount_amount' => 26000.00,
+            'net_extension_amount' => 104000.00,
+            'amount' => 104000.00,
+            'cash_received' => 110000.00,
+            'cash_change' => 6000.00,
+        ]);
+
+        $this->assertDatabaseHas('vouchers', [
+            'id' => $voucher->id,
+            'usage_count' => 1,
+        ]);
+
+        $this->assertDatabaseHas('voucher_usages', [
+            'voucher_id' => $voucher->id,
+            'booking_id' => $booking->id,
+            'customer_id' => $this->customer->id,
+            'discount_amount' => 26000.00,
+        ]);
+
+        $booking->refresh();
+        // 180,000 initial + 104,000 net extension = 284,000 total bill
+        $this->assertEquals(284000.00, (float) $booking->total_bill);
+        $this->assertEquals('paid', $booking->payment_status);
+    }
+
+    public function test_extend_booking_with_fixed_voucher_applies_correctly(): void
+    {
+        $booking = $this->createActiveBooking(24, 180000.00);
+        $booking->update([
+            'primary_subtotal' => 150000.00,
+            'addon_subtotal' => 30000.00,
+            'subtotal_amount' => 180000.00,
+            'total_bill' => 180000.00,
+        ]);
+        $booking->items()->where('item_type', 'primary')->update(['unit_price' => 150000.00]);
+        $booking->items()->where('item_type', 'addon')->update(['unit_price' => 30000.00]);
+
+        $voucher = Voucher::create([
+            'business_id' => $this->business->id,
+            'code' => 'HEMAT30RB',
+            'name' => 'Potongan Langsung Rp 30.000',
+            'discount_type' => 'fixed',
+            'discount_value' => 30000.00,
+            'discount_amount' => 30000.00,
+            'discount_percentage' => 0.00,
+            'min_transaction_amount' => 100000.00,
+            'start_at' => Carbon::now()->subDay(),
+            'end_at' => Carbon::now()->addMonth(),
+            'created_by' => $this->owner->id,
+            'is_active' => true,
+        ]);
+
+        $response = $this->requestAs($this->staff)->postJson("/api/v1/bookings/{$booking->id}/adjust-duration", [
+            'direction' => 'increase',
+            'hours_delta' => 24,
+            'voucher_code' => 'HEMAT30RB',
+        ]);
+
+        $response->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.voucher_id', $voucher->id)
+            ->assertJsonPath('data.voucher_code', 'HEMAT30RB')
+            ->assertJsonPath('data.extension_subtotal', 130000)
+            ->assertJsonPath('data.discount_amount', 30000)
+            ->assertJsonPath('data.net_extension_amount', 100000);
+
+        $this->assertEquals(1, $voucher->fresh()->usage_count);
+        $this->assertEquals(280000.00, (float) $booking->fresh()->total_bill);
+    }
+
+    public function test_extend_booking_rejects_voucher_below_min_transaction_of_extension_subtotal(): void
+    {
+        // Initial booking is 180k, extension_subtotal is 130k, so total is 310k.
+        // Voucher requires min_transaction_amount = 200k. Because validation must check
+        // extension_subtotal (130k) only, it must be rejected with 422.
+        $booking = $this->createActiveBooking(24, 180000.00);
+        $booking->update([
+            'primary_subtotal' => 150000.00,
+            'addon_subtotal' => 30000.00,
+            'subtotal_amount' => 180000.00,
+            'total_bill' => 180000.00,
+        ]);
+        $booking->items()->where('item_type', 'primary')->update(['unit_price' => 150000.00]);
+        $booking->items()->where('item_type', 'addon')->update(['unit_price' => 30000.00]);
+
+        $voucher = Voucher::create([
+            'business_id' => $this->business->id,
+            'code' => 'MIN200K',
+            'name' => 'Promo Minimal 200rb',
+            'discount_percentage' => 15.00,
+            'min_transaction_amount' => 200000.00,
+            'start_at' => Carbon::now()->subDay(),
+            'end_at' => Carbon::now()->addMonth(),
+            'created_by' => $this->owner->id,
+            'is_active' => true,
+        ]);
+
+        $response = $this->requestAs($this->staff)->postJson("/api/v1/bookings/{$booking->id}/adjust-duration", [
+            'direction' => 'increase',
+            'hours_delta' => 24,
+            'voucher_code' => 'MIN200K',
+        ]);
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['voucher_code']);
+
+        $this->assertEquals(0, $voucher->fresh()->usage_count);
+    }
+
+    public function test_reduce_booking_duration_rejects_voucher_with_422(): void
+    {
+        $booking = $this->createActiveBooking(48, 0.00);
+
+        $voucher = Voucher::create([
+            'business_id' => $this->business->id,
+            'code' => 'NO-REDUCE',
+            'name' => 'Voucher Hanya Perpanjang',
+            'discount_percentage' => 10.00,
+            'min_transaction_amount' => 50000.00,
+            'start_at' => Carbon::now()->subDay(),
+            'end_at' => Carbon::now()->addMonth(),
+            'created_by' => $this->owner->id,
+            'is_active' => true,
+        ]);
+
+        $response = $this->requestAs($this->staff)->postJson("/api/v1/bookings/{$booking->id}/adjust-duration", [
+            'direction' => 'decrease',
+            'hours_delta' => 24,
+            'voucher_code' => 'NO-REDUCE',
+            'manager_pin' => '123456',
+        ]);
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['voucher_code']);
+
+        $this->assertEquals(0, $voucher->fresh()->usage_count);
     }
 }

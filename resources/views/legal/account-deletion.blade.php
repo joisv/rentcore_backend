@@ -223,7 +223,7 @@
         <section class="card">
             <h1>Permintaan Penghapusan Akun SewaKasir</h1>
             <p>
-                Sesuai Kebijakan Data Pengguna Google Play, Anda dapat meminta penonaktifan permanen dan penghapusan/anonimisasi data akun pribadi SewaKasir Anda baik langsung dari dalam aplikasi maupun melalui formulir web publik di halaman ini.
+                <strong>SewaKasir</strong> adalah platform Point-of-Sale (POS) dan manajemen inventaris universal untuk semua jenis usaha sewa (Sistem Kasir &amp; Pencatatan Semua Bisnis Sewa). Sesuai Kebijakan Data Pengguna Google Play, Anda dapat meminta penonaktifan permanen dan penghapusan/anonimisasi data akun pribadi SewaKasir Anda baik langsung dari dalam aplikasi maupun melalui formulir web publik di halaman ini.
             </p>
 
             <h2>Cara Menghapus Akun</h2>

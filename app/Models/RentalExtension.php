@@ -23,6 +23,11 @@ class RentalExtension extends Model
         'new_end_at',
         'additional_hours', // backward compatibility
         'additional_fee', // backward compatibility
+        'voucher_id',
+        'voucher_code',
+        'extension_subtotal',
+        'discount_amount',
+        'net_extension_amount',
     ];
 
     protected $casts = [
@@ -32,7 +37,16 @@ class RentalExtension extends Model
         'hours_delta' => 'integer',
         'additional_fee' => 'decimal:2',
         'fee_delta' => 'decimal:2',
+        'voucher_id' => 'integer',
+        'extension_subtotal' => 'decimal:2',
+        'discount_amount' => 'decimal:2',
+        'net_extension_amount' => 'decimal:2',
     ];
+
+    public function voucher(): BelongsTo
+    {
+        return $this->belongsTo(Voucher::class);
+    }
 
     public function booking(): BelongsTo
     {

@@ -19,6 +19,7 @@ class LegalPagesTest extends TestCase
             ->assertOk()
             ->assertSee('SEWAKASIR')
             ->assertSee('SewaKasir')
+            ->assertSee('Sistem Kasir &amp; Pencatatan Semua Bisnis Sewa', false)
             ->assertDontSee('Rentcore')
             ->assertDontSee('RENTCORE')
             ->assertSee('Kebijakan Privasi')
@@ -29,6 +30,7 @@ class LegalPagesTest extends TestCase
             ->assertOk()
             ->assertSee('SEWAKASIR')
             ->assertSee('Permintaan Penghapusan Akun SewaKasir')
+            ->assertSee('Sistem Kasir &amp; Pencatatan Semua Bisnis Sewa', false)
             ->assertDontSee('Rentcore')
             ->assertDontSee('RENTCORE')
             ->assertSee('7 hari');

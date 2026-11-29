@@ -61,6 +61,9 @@ Route::prefix('v1')->group(function () {
         Route::patch('/notifications/{id}/read', [NotificationController::class, 'markAsRead']);
         Route::post('/notifications/read-all', [NotificationController::class, 'markAllAsRead']);
 
+        // Inventory Import CSV Template Download
+        Route::get('/inventory/import-template', [AssetController::class, 'downloadImportTemplate']);
+
         // --- Tenant Scoped Operations (Guarded by TenantContextMiddleware) ---
         Route::middleware('tenant.context')->group(function () {
 
@@ -118,6 +121,7 @@ Route::prefix('v1')->group(function () {
             Route::post('/pricing/calculate', [ProductController::class, 'calculatePrice']);
 
             // Assets & Catalog (Read & Write CRUD)
+            Route::post('/inventory/bulk-import', [AssetController::class, 'bulkImport']);
             Route::get('/assets', [AssetController::class, 'index']);
             Route::post('/assets', [AssetController::class, 'store']);
             Route::get('/assets/models', [AssetController::class, 'models']);
