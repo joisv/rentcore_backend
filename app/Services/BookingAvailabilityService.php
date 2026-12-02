@@ -22,6 +22,12 @@ class BookingAvailabilityService
         'active',
     ];
 
+    public const INACTIVE_RESERVATION_STATUSES = [
+        'cancelled',
+        'completed',
+        'returned',
+    ];
+
     public const FLOATING_RESERVATION_STATUSES = [
         'pending',
         'booked',
@@ -519,12 +525,15 @@ class BookingAvailabilityService
         Carbon $endAt,
         ?int $excludeBookingId = null
     ): ?Booking {
+        $startAtUtc = $startAt->copy()->utc();
+        $endAtUtc = $endAt->copy()->utc();
         $now = Carbon::now()->utc();
 
         $query = Booking::withoutGlobalScopes()
             ->when($asset->business_id, fn ($q) => $q->where('business_id', $asset->business_id))
             ->when($asset->affiliate_id, fn ($q) => $q->where('affiliate_id', $asset->affiliate_id))
             ->whereIn('status', self::ACTIVE_RESERVATION_STATUSES)
+            ->whereNotIn('status', self::INACTIVE_RESERVATION_STATUSES)
             ->when($excludeBookingId, fn ($q) => $q->where('id', '!=', $excludeBookingId))
             ->where(function ($bq) use ($asset) {
                 $bq->where('asset_unit_id', $asset->id)
@@ -535,12 +544,13 @@ class BookingAvailabilityService
                             });
                     });
             })
-            ->where('start_at', '<', $endAt)
-            ->where(function ($q) use ($startAt, $now) {
-                $q->where('end_at', '>', $startAt);
-                if ($now->gte($startAt)) {
-                    $q->orWhere(function ($oq) {
-                        $oq->whereIn('status', ['rented', 'active']);
+            ->where('start_at', '<', $endAtUtc)
+            ->where(function ($q) use ($startAtUtc, $now) {
+                $q->where('end_at', '>', $startAtUtc);
+                if ($now->gte($startAtUtc)) {
+                    $q->orWhere(function ($oq) use ($now) {
+                        $oq->whereIn('status', ['rented', 'active'])
+                            ->where('end_at', '<=', $now);
                     });
                 }
             })
@@ -630,17 +640,20 @@ class BookingAvailabilityService
         ?int $excludeBookingId = null,
         ?int $businessId = null
     ): Collection {
+        $startAtUtc = $startAt->copy()->utc();
+        $endAtUtc = $endAt->copy()->utc();
         $now = Carbon::now()->utc();
 
         return Booking::withoutGlobalScopes()
             ->when($businessId !== null, fn ($q) => $q->where('business_id', $businessId))
             ->where('affiliate_id', $branchId)
             ->whereIn('status', self::ACTIVE_RESERVATION_STATUSES)
+            ->whereNotIn('status', self::INACTIVE_RESERVATION_STATUSES)
             ->when($excludeBookingId, fn ($q) => $q->where('id', '!=', $excludeBookingId))
-            ->where('start_at', '<', $endAt)
-            ->where(function ($q) use ($startAt, $now) {
-                $q->where('end_at', '>', $startAt);
-                if ($now->gte($startAt)) {
+            ->where('start_at', '<', $endAtUtc)
+            ->where(function ($q) use ($startAtUtc, $now) {
+                $q->where('end_at', '>', $startAtUtc);
+                if ($now->gte($startAtUtc)) {
                     $q->orWhere(function ($oq) use ($now) {
                         $oq->whereIn('status', ['rented', 'active'])
                            ->where('end_at', '<=', $now);

@@ -1325,8 +1325,13 @@ class BusinessController extends Controller
             ], 403);
         }
 
+        if (!$request->has('pin') && $request->has('manager_pin')) {
+            $request->merge(['pin' => $request->input('manager_pin')]);
+        }
+
         $validated = $request->validate([
             'pin' => 'required|string|regex:/^\d{6}$/',
+            'branch_id' => 'nullable|integer',
         ]);
 
         $targetMember = BusinessMember::with('user')
@@ -1334,9 +1339,23 @@ class BusinessController extends Controller
             ->where('id', $memberId)
             ->firstOrFail();
 
+        $pinString = (string) $validated['pin'];
         $targetUser = $targetMember->user;
-        $targetUser->manager_override_pin = Hash::make($validated['pin']);
+        $targetUser->manager_override_pin = Hash::make($pinString);
         $targetUser->save();
+
+        if (!empty($validated['branch_id'])) {
+            $branchExists = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('id', (int) $validated['branch_id'])
+                ->where('business_id', $businessId)
+                ->exists();
+            if ($branchExists) {
+                BranchMember::firstOrCreate([
+                    'business_member_id' => $targetMember->id,
+                    'affiliate_id' => (int) $validated['branch_id'],
+                ]);
+            }
+        }
 
         AuditLogService::log(
             $user,

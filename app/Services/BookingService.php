@@ -467,71 +467,90 @@ class BookingService
             }
 
             // 10. Record Single Source of Truth Payment Transaction
+            $hasExplicitPaymentSpec = !empty($data['payment_method_id'])
+                || !empty($data['payment_method'])
+                || !empty($data['payment_channel']);
             $paymentMethod = PaymentMethod::resolveFromInput(
                 $data['payment_method_id'] ?? null,
                 $data['payment_method'] ?? null,
                 $data['payment_channel'] ?? null
             );
-            if (!$paymentMethod) {
+
+            if ($totalBill <= 0 && !$paymentMethod) {
+                $paymentMethod = PaymentMethod::whereRaw('UPPER(code) = ?', ['CASH'])->first()
+                    ?? PaymentMethod::where('is_active', true)->first()
+                    ?? PaymentMethod::first();
+            }
+
+            if ($totalBill > 0 && !$paymentMethod) {
                 throw ValidationException::withMessages([
                     'payment_method_id' => ['Metode pembayaran tidak valid atau tidak ditemukan.'],
                 ]);
             }
-            $data['payment_method_id'] = $paymentMethod->id;
-            $isCash = strtoupper($paymentMethod->code) === 'CASH' || stripos($paymentMethod->name, 'tunai') !== false;
 
-            // Enforce business & branch payment method availability
-            $business = Business::find($businessId);
-            if ($business && !$business->isPaymentMethodEnabled($paymentMethod, (int)$affiliateId)) {
-                throw ValidationException::withMessages([
-                    'payment_method_id' => ["Metode pembayaran {$paymentMethod->name} sedang dinonaktifkan oleh pemilik usaha."],
-                ]);
+            if ($paymentMethod) {
+                $data['payment_method_id'] = $paymentMethod->id;
+                $isCash = strtoupper($paymentMethod->code) === 'CASH' || stripos($paymentMethod->name, 'tunai') !== false;
+
+                // Enforce business & branch payment method availability for positive bills or explicitly selected methods
+                $business = Business::find($businessId);
+                if (($totalBill > 0 || $hasExplicitPaymentSpec) && $business && !$business->isPaymentMethodEnabled($paymentMethod, (int)$affiliateId)) {
+                    throw ValidationException::withMessages([
+                        'payment_method_id' => ["Metode pembayaran {$paymentMethod->name} sedang dinonaktifkan oleh pemilik usaha."],
+                    ]);
+                }
+
+                // Re-verify Active Shift before committing direct rental payment
+                if (!empty($data['shift_id'])) {
+                    $activeShift = \App\Models\CashDrawerShift::where('id', $data['shift_id'])
+                        ->where('branch_id', (int)$affiliateId)
+                        ->where('status', 'open')
+                        ->first();
+                }
+                if ($totalBill > 0) {
+                    $activeShift = $activeShift ?? ShiftEnforcementService::requireActiveShift(
+                        (int)$affiliateId,
+                        $cashier,
+                        $isCash,
+                        'memproses transaksi'
+                    );
+                }
+
+                if ($totalBill > 0 && $isCash && isset($data['cash_received']) && (float)$data['cash_received'] < $totalBill) {
+                    throw ValidationException::withMessages([
+                        'cash_received' => [
+                            'Jumlah uang tunai yang diterima (Rp ' . number_format((float)$data['cash_received'], 0, ',', '.') . 
+                            ') kurang dari total tagihan (Rp ' . number_format($totalBill, 0, ',', '.') . ').'
+                        ],
+                    ]);
+                }
+
+                $cashReceived = $totalBill <= 0
+                    ? 0.00
+                    : ($isCash
+                        ? (isset($data['cash_received']) ? (float)$data['cash_received'] : $totalBill)
+                        : $totalBill);
+                $cashChange = ($totalBill > 0 && $isCash) ? max(0, $cashReceived - $totalBill) : 0.00;
+
+                $this->recordRentalAndDepositTransactions(
+                    $booking,
+                    $affiliate,
+                    $cashier,
+                    $paymentMethod,
+                    $isCash,
+                    $totalBill,
+                    $depositFee,
+                    $cashReceived,
+                    $cashChange,
+                    'settlement',
+                    $activeShift?->id,
+                    $totalBill <= 0
+                        ? 'Sewa lunas Rp 0 (diskon / voucher 100%)'
+                        : 'Pembayaran lunas sewa langsung di counter kasir',
+                    $idempotencyKey,
+                    !empty($data['external_reference']) ? (string)$data['external_reference'] : null
+                );
             }
-
-            // Re-verify Active Shift before committing direct rental payment
-            if (!empty($data['shift_id'])) {
-                $activeShift = \App\Models\CashDrawerShift::where('id', $data['shift_id'])
-                    ->where('branch_id', (int)$affiliateId)
-                    ->where('status', 'open')
-                    ->first();
-            }
-            $activeShift = $activeShift ?? ShiftEnforcementService::requireActiveShift(
-                (int)$affiliateId,
-                $cashier,
-                $isCash,
-                'memproses transaksi'
-            );
-
-            if ($isCash && isset($data['cash_received']) && (float)$data['cash_received'] < $totalBill) {
-                throw ValidationException::withMessages([
-                    'cash_received' => [
-                        'Jumlah uang tunai yang diterima (Rp ' . number_format((float)$data['cash_received'], 0, ',', '.') . 
-                        ') kurang dari total tagihan (Rp ' . number_format($totalBill, 0, ',', '.') . ').'
-                    ],
-                ]);
-            }
-
-            $cashReceived = $isCash
-                ? (isset($data['cash_received']) ? (float)$data['cash_received'] : $totalBill)
-                : $totalBill;
-            $cashChange = $isCash ? max(0, $cashReceived - $totalBill) : 0.00;
-
-            $this->recordRentalAndDepositTransactions(
-                $booking,
-                $affiliate,
-                $cashier,
-                $paymentMethod,
-                $isCash,
-                $totalBill,
-                $depositFee,
-                $cashReceived,
-                $cashChange,
-                'settlement',
-                $activeShift?->id,
-                'Pembayaran lunas sewa langsung di counter kasir',
-                $idempotencyKey,
-                !empty($data['external_reference']) ? (string)$data['external_reference'] : null
-            );
 
             // 11. Immutable Security Audit Logging
             AuditLogService::log(
@@ -1502,9 +1521,11 @@ class BookingService
         ?string $reason = null,
         bool $refundDp = false,
         ?string $managerPin = null,
-        ?int $paymentMethodId = null
+        ?int $paymentMethodId = null,
+        ?float $refundAmount = null,
+        ?string $refundMethod = null
     ): Booking {
-        return DB::transaction(function () use ($booking, $actor, $reason, $refundDp, $managerPin, $paymentMethodId) {
+        return DB::transaction(function () use ($booking, $actor, $reason, $refundDp, $managerPin, $paymentMethodId, $refundAmount, $refundMethod) {
             $lockedBooking = Booking::withoutGlobalScopes()
                 ->with(['payments', 'items.asset', 'assetUnit', 'customer', 'assetModel', 'affiliate'])
                 ->lockForUpdate()
@@ -1534,33 +1555,67 @@ class BookingService
                     ->update(['status' => 'ready']);
             }
 
-            // Optional DP refund (requires Manager PIN + active shift)
+            // Optional DP / partial cash refund (requires active shift + Manager PIN for non-admin staff)
             $lockedBooking->recalculateFinancials(false);
-            $paidAmount = (float) $lockedBooking->paid_amount;
+            $paidAmount = round((float) $lockedBooking->paid_amount, 2);
 
-            if ($refundDp && $paidAmount > 0) {
-                $approver = ManagerPinVerificationService::verify(
-                    $actor,
-                    $managerPin,
-                    $lockedBooking->business_id ? (int) $lockedBooking->business_id : null,
-                    (int) $lockedBooking->affiliate_id,
-                    'Pengembalian DP saat pembatalan booking memerlukan otorisasi PIN Manager.',
-                    request()?->ip(),
-                    'BookingCancel'
-                );
+            $effectiveRefundAmount = 0.0;
+            if ($refundAmount !== null && $refundAmount > 0) {
+                if (round($refundAmount, 2) > $paidAmount) {
+                    throw ValidationException::withMessages([
+                        'refund_amount' => [
+                            'Nominal pengembalian (Rp ' . number_format($refundAmount, 0, ',', '.') .
+                            ') tidak boleh melebihi total pembayaran yang masuk (Rp ' . number_format($paidAmount, 0, ',', '.') . ').',
+                        ],
+                    ]);
+                }
+                $effectiveRefundAmount = round($refundAmount, 2);
+            } elseif ($refundDp && $paidAmount > 0) {
+                $effectiveRefundAmount = $paidAmount;
+            }
+
+            if ($effectiveRefundAmount > 0) {
+                $member = $lockedBooking->business_id ? $actor->getBusinessMembership((int) $lockedBooking->business_id) : null;
+                $isOwnerOrAdmin = ($member && $member->isAdmin())
+                    || $actor->role === 'owner'
+                    || $actor->isSuperAdmin()
+                    || $actor->isPlatformAdmin();
+
+                $hasPin = $managerPin !== null && trim($managerPin) !== '';
+                if ($hasPin || !$isOwnerOrAdmin) {
+                    $approver = ManagerPinVerificationService::verify(
+                        $actor,
+                        $hasPin ? trim($managerPin) : null,
+                        $lockedBooking->business_id ? (int) $lockedBooking->business_id : null,
+                        (int) $lockedBooking->affiliate_id,
+                        'Pengembalian DP saat pembatalan booking memerlukan otorisasi PIN Manager.',
+                        request()?->ip(),
+                        'BookingCancel'
+                    );
+                } else {
+                    $approver = $actor;
+                }
+
+                $resolvedMethod = $paymentMethodId
+                    ? PaymentMethod::find($paymentMethodId)
+                    : ($refundMethod ? PaymentMethod::resolveFromInput(null, $refundMethod, $refundMethod) : null);
+
+                if (!$resolvedMethod) {
+                    $latestMethodId = $lockedBooking->payments()->where('direction', 'inflow')->latest('id')->value('payment_method_id');
+                    $resolvedMethod = ($latestMethodId ? PaymentMethod::find($latestMethodId) : null)
+                        ?? PaymentMethod::whereRaw('UPPER(code) = ?', ['CASH'])->first()
+                        ?? PaymentMethod::first();
+                }
+
+                $resolvedMethodId = $resolvedMethod?->id ?? 1;
+                $isCashRefund = strtoupper((string) ($resolvedMethod?->code ?? 'CASH')) === 'CASH';
 
                 $activeShift = ShiftEnforcementService::requireActiveShift(
                     (int) $lockedBooking->affiliate_id,
                     $actor,
-                    true,
-                    'mengeluarkan pengembalian dana DP pembatalan booking dari laci kasir'
+                    $isCashRefund,
+                    'mengeluarkan pengembalian dana pembatalan booking dari laci kasir'
                 );
-
-                $resolvedMethodId = $paymentMethodId
-                    ?? $lockedBooking->payments()->where('direction', 'inflow')->latest('id')->value('payment_method_id')
-                    ?? PaymentMethod::where('code', 'CASH')->value('id')
-                    ?? PaymentMethod::value('id')
-                    ?? 1;
 
                 $datePrefix = Carbon::now()->format('ymd');
                 $countToday = PaymentTransaction::withoutGlobalScopes()
@@ -1584,7 +1639,7 @@ class BookingService
                     'reversal_of_id' => $latestInflowId,
                     'type' => 'refund',
                     'direction' => 'outflow',
-                    'amount' => $paidAmount,
+                    'amount' => $effectiveRefundAmount,
                     'cash_received' => 0.00,
                     'cash_change' => 0.00,
                     'notes' => $reason
@@ -1609,8 +1664,9 @@ class BookingService
                 $lockedBooking->booking_code,
                 [
                     'booking_code' => $lockedBooking->booking_code,
-                    'refund_dp' => $refundDp,
-                    'refunded_amount' => $refundDp ? $paidAmount : 0.0,
+                    'refund_dp' => $refundDp || $effectiveRefundAmount > 0,
+                    'refunded_amount' => $effectiveRefundAmount,
+                    'refund_method' => $refundMethod,
                     'reason' => $reason,
                 ],
                 null,

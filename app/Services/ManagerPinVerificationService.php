@@ -36,9 +36,11 @@ class ManagerPinVerificationService
         ?int $branchId,
         string $missingPinMessage = 'Otorisasi PIN Manager diperlukan untuk tindakan ini.',
         ?string $ipAddress = null,
-        string $auditContext = 'ManagerOverride'
+        string $auditContext = 'ManagerOverride',
+        bool $allowBranchStaffWithPin = false
     ): User {
-        if (empty($pin)) {
+        $normalizedPin = $pin !== null ? trim((string) $pin) : '';
+        if ($normalizedPin === '') {
             throw ValidationException::withMessages([
                 'manager_pin' => [$missingPinMessage],
             ]);
@@ -88,12 +90,12 @@ class ManagerPinVerificationService
             }, 'businessMembers.branchMembers']);
 
         if ($businessId) {
-            $candidatesQuery->where(function ($outer) use ($businessId, $branchId) {
+            $candidatesQuery->where(function ($outer) use ($businessId, $branchId, $allowBranchStaffWithPin) {
                 // Standard multi-tenant membership with explicit owner/admin role + branch scope
-                $outer->whereHas('businessMembers', function ($bm) use ($businessId, $branchId) {
+                $outer->whereHas('businessMembers', function ($bm) use ($businessId, $branchId, $allowBranchStaffWithPin) {
                     $bm->where('business_id', $businessId)
                         ->where('is_active', true)
-                        ->where(function ($roleQ) use ($branchId) {
+                        ->where(function ($roleQ) use ($branchId, $allowBranchStaffWithPin) {
                             $roleQ->where('role', 'owner')
                                 ->orWhere(function ($adminQ) use ($branchId) {
                                     $adminQ->where('role', 'admin');
@@ -108,6 +110,17 @@ class ManagerPinVerificationService
                                         });
                                     }
                                 });
+
+                            // Branch-assigned staff explicitly granted a Manager PIN by Owner/Admin
+                            if ($allowBranchStaffWithPin && $branchId) {
+                                $roleQ->orWhere(function ($staffQ) use ($branchId) {
+                                    $staffQ->where('role', 'staff')
+                                        ->where(function ($branchScope) use ($branchId) {
+                                            $branchScope->whereHas('user', fn ($uq) => $uq->where('affiliate_id', $branchId))
+                                                ->orWhereHas('branchMembers', fn ($brm) => $brm->where('affiliate_id', $branchId));
+                                        });
+                                });
+                            }
                         });
                 })
                 // Legacy fallback: direct user role owner/admin when no business_members entry exists
@@ -142,8 +155,8 @@ class ManagerPinVerificationService
 
         $candidates = $candidatesQuery->get();
 
-        $matchingManager = $candidates->first(function (User $mgr) use ($pin) {
-            return password_verify($pin, (string) $mgr->manager_override_pin);
+        $matchingManager = $candidates->first(function (User $mgr) use ($normalizedPin) {
+            return password_verify($normalizedPin, (string) $mgr->manager_override_pin);
         });
 
         if (!$matchingManager) {

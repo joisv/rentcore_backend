@@ -57,6 +57,11 @@ class PaymentSettingRequest extends FormRequest
             if ($rawBranch === 'all' || $rawBranch === 'null' || $rawBranch === '') {
                 $mergeData['branch_id'] = null;
             }
+        } elseif ($this->header('X-Branch-Id')) {
+            $headerBranch = trim((string) $this->header('X-Branch-Id'));
+            if ($headerBranch !== '' && $headerBranch !== 'all' && $headerBranch !== 'null' && is_numeric($headerBranch)) {
+                $mergeData['branch_id'] = (int) $headerBranch;
+            }
         }
 
         $rawEwallet = $this->input('ewallet_enabled')

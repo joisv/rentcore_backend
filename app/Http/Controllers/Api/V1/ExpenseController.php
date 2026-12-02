@@ -260,16 +260,18 @@ class ExpenseController extends Controller
             if (!$requirePin) {
                 $approvedBy = $user->id;
             } else {
+                $rawPin = isset($validated['manager_pin']) ? trim((string)$validated['manager_pin']) : null;
                 $matchingManager = ManagerPinVerificationService::verify(
                     $user,
-                    $validated['manager_pin'] ?? null,
+                    $rawPin,
                     $businessId ? (int)$businessId : null,
                     (int)$branchId,
                     'Pengeluaran kas cabang di atas Rp ' . number_format($threshold, 0, ',', '.') .
                     ' (Rp ' . number_format($amount, 0, ',', '.') .
                     ') wajib diverifikasi menggunakan PIN Manager Cabang.',
                     $request->ip(),
-                    'BranchExpense'
+                    'BranchExpense',
+                    true
                 );
                 $approvedBy = $matchingManager->id;
             }

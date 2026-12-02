@@ -123,7 +123,10 @@ class PaymentSettingsController extends Controller
                 $branchId = (int)$rawBranch;
             }
         } elseif ($request->header('X-Branch-Id')) {
-            $branchId = (int)$request->header('X-Branch-Id');
+            $headerBranch = trim((string)$request->header('X-Branch-Id'));
+            if ($headerBranch !== '' && $headerBranch !== 'null' && $headerBranch !== 'all' && is_numeric($headerBranch)) {
+                $branchId = (int)$headerBranch;
+            }
         } elseif ($user?->affiliate_id) {
             $branchId = (int)$user->affiliate_id;
         }
@@ -184,6 +187,11 @@ class PaymentSettingsController extends Controller
             if ($rawBranch !== null && $rawBranch !== '' && $rawBranch !== 'null' && $rawBranch !== 'all') {
                 $branchId = (int)$rawBranch;
             }
+        } elseif ($request->header('X-Branch-Id')) {
+            $headerBranch = trim((string)$request->header('X-Branch-Id'));
+            if ($headerBranch !== '' && $headerBranch !== 'null' && $headerBranch !== 'all' && is_numeric($headerBranch)) {
+                $branchId = (int)$headerBranch;
+            }
         }
 
         $branch = null;
@@ -228,14 +236,31 @@ class PaymentSettingsController extends Controller
             $newConfig['ewallet_enabled'] = $toBool($rawVal, true);
         }
 
+        $defaultProviders = [
+            'shopeepay' => true,
+            'dana' => true,
+            'gopay' => true,
+            'linkaja' => true,
+            'ovo' => true,
+        ];
+        $existingProviders = is_array($newConfig['ewallet_providers'] ?? null)
+            ? $newConfig['ewallet_providers']
+            : [];
+        $normalizedProviders = array_merge($defaultProviders, $existingProviders);
+        foreach ($normalizedProviders as $provKey => $provVal) {
+            $normalizedProviders[$provKey] = $toBool($provVal, true);
+        }
+
         if ($request->has('ewallet_providers') && is_array($request->input('ewallet_providers'))) {
             $providers = $request->input('ewallet_providers');
-            $normalizedProviders = $newConfig['ewallet_providers'] ?? [];
             foreach ($providers as $provKey => $provVal) {
                 $normalizedProviders[$provKey] = $toBool($provVal, true);
             }
-            $newConfig['ewallet_providers'] = $normalizedProviders;
         }
+        if ($request->has('gopay_enabled')) {
+            $normalizedProviders['gopay'] = $toBool($request->input('gopay_enabled'), true);
+        }
+        $newConfig['ewallet_providers'] = $normalizedProviders;
 
         if ($request->hasAny(['qris_statis_enabled', 'static_qris', 'is_qris_enabled', 'qris_enabled'])) {
             $rawVal = $request->input('qris_statis_enabled')

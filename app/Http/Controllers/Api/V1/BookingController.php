@@ -313,9 +313,15 @@ class BookingController extends Controller
             'manual_discount_amount' => 'nullable|numeric|min:0',
             'manual_discount_reason' => 'nullable|string',
             'manager_pin' => 'nullable|string',
-            'payment_method_id' => ($isScheduled ? 'nullable' : 'required_without_all:payment_method,payment_channel') . '|nullable|integer|exists:payment_methods,id',
+            'payment_method_id' => (($isScheduled
+                || ($request->has('paid_amount') && $request->input('paid_amount') !== null && (float) $request->input('paid_amount') <= 0)
+                || ($request->has('total_amount') && $request->input('total_amount') !== null && (float) $request->input('total_amount') <= 0)
+                || $request->filled('voucher_code'))
+                ? 'nullable'
+                : 'required_without_all:payment_method,payment_channel') . '|nullable|integer|exists:payment_methods,id',
             'payment_method' => 'nullable|string|max:50',
             'payment_channel' => 'nullable|string|max:50',
+            'total_amount' => 'nullable|numeric|min:0',
             'paid_amount' => 'nullable|numeric|min:0',
             'dp_amount' => 'nullable|numeric|min:0',
             'cash_received' => 'nullable|numeric|min:0',
@@ -599,7 +605,7 @@ class BookingController extends Controller
             }
 
             $additionalHours = (int)$request->additional_hours;
-            $previousEndAt = Carbon::parse($booking->end_at);
+            $previousEndAt = Carbon::parse($booking->end_at)->utc();
             $newEndAt = (clone $previousEndAt)->addHours($additionalHours);
 
             // Collision check: verify active asset is not booked for subsequent confirmed reservation
@@ -1732,6 +1738,8 @@ class BookingController extends Controller
         $validated = $request->validate([
             'reason' => 'nullable|string|max:255',
             'refund_dp' => 'nullable|boolean',
+            'refund_amount' => 'nullable|numeric|min:0',
+            'refund_method' => 'nullable|string|max:50',
             'manager_pin' => 'nullable|string',
             'payment_method_id' => 'nullable|integer|exists:payment_methods,id',
         ]);
@@ -1743,7 +1751,9 @@ class BookingController extends Controller
             $validated['reason'] ?? null,
             (bool) ($validated['refund_dp'] ?? false),
             $validated['manager_pin'] ?? null,
-            isset($validated['payment_method_id']) ? (int) $validated['payment_method_id'] : null
+            isset($validated['payment_method_id']) ? (int) $validated['payment_method_id'] : null,
+            isset($validated['refund_amount']) ? (float) $validated['refund_amount'] : null,
+            $validated['refund_method'] ?? null
         );
 
         return response()->json([
