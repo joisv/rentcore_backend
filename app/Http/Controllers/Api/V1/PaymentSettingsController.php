@@ -127,8 +127,21 @@ class PaymentSettingsController extends Controller
             if ($headerBranch !== '' && $headerBranch !== 'null' && $headerBranch !== 'all' && is_numeric($headerBranch)) {
                 $branchId = (int)$headerBranch;
             }
-        } elseif ($user?->affiliate_id) {
+        } elseif ($tenantContext->isBranchRestricted()) {
+            $branchId = $tenantContext->getBranchId();
+        } elseif (!$businessId && $user?->affiliate_id) {
             $branchId = (int)$user->affiliate_id;
+        }
+
+        if ($tenantContext->isBranchRestricted()) {
+            $branchId = $branchId ?? $tenantContext->getBranchId();
+            if (!$branchId || !$tenantContext->canAccessBranch($branchId)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
         }
 
         $business = Business::find($businessId);
@@ -142,6 +155,20 @@ class PaymentSettingsController extends Controller
                 'success' => false,
                 'message' => 'Bisnis tidak ditemukan.',
             ], 404);
+        }
+
+        if ($branchId !== null) {
+            $belongsToBusiness = Affiliate::withoutGlobalScopes()
+                ->where('id', $branchId)
+                ->where('business_id', $business->id)
+                ->exists();
+            if (!$belongsToBusiness) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Cabang tidak ditemukan pada bisnis ini.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
         }
 
         $cacheKey = $branchId ? "branch_{$branchId}_payment_settings" : "business_{$businessId}_payment_settings";
@@ -194,9 +221,26 @@ class PaymentSettingsController extends Controller
             }
         }
 
+        if ($tenantContext->isBranchRestricted()) {
+            if (!$branchId || !$tenantContext->canAccessBranch($branchId)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses ditolak. Admin cabang hanya dapat mengubah konfigurasi pembayaran cabang yang ditugaskan.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
+        }
+
         $branch = null;
         if ($branchId) {
-            $branch = $business->branches()->findOrFail($branchId);
+            $branch = $business->branches()->withoutGlobalScope(\App\Scopes\TenantScope::class)->find($branchId);
+            if (!$branch) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Cabang tidak ditemukan pada bisnis ini.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
         }
 
         // Get existing config to merge
@@ -527,7 +571,12 @@ class PaymentSettingsController extends Controller
             if (!$branch) {
                 return response()->json(['message' => 'Cabang tidak ditemukan pada bisnis ini.'], 404);
             }
+            if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int) $branch->id)) {
+                return response()->json(['message' => 'Anda tidak memiliki akses ke QRIS cabang lain.'], 403);
+            }
             $resolvedBranchId = $branch->id;
+        } elseif ($tenantContext->isBranchRestricted()) {
+            $resolvedBranchId = $tenantContext->getBranchId();
         }
 
         $config = $business->getPaymentMethodsConfig($resolvedBranchId);

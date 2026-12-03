@@ -37,9 +37,28 @@ class CashierController extends Controller
                 $branchId = (int)$rawBranch;
             }
         } elseif ($request->header('X-Branch-Id')) {
-            $branchId = (int)$request->header('X-Branch-Id');
-        } elseif ($user?->affiliate_id) {
+            $headerBranch = trim((string)$request->header('X-Branch-Id'));
+            if ($headerBranch !== '' && $headerBranch !== 'null' && $headerBranch !== 'all' && is_numeric($headerBranch)) {
+                $branchId = (int)$headerBranch;
+            }
+        } elseif ($tenantContext->isBranchRestricted()) {
+            $branchId = $tenantContext->getBranchId();
+        } elseif (!$businessId && $user?->affiliate_id) {
             $branchId = (int)$user->affiliate_id;
+        }
+
+        if ($branchId !== null && $businessId) {
+            $branchExists = \App\Models\Affiliate::withoutGlobalScopes()
+                ->where('id', $branchId)
+                ->where('business_id', $businessId)
+                ->exists();
+            if (!$branchExists || ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch($branchId))) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Cabang tidak valid untuk bisnis rental ini.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
         }
 
         $cacheKey = $branchId ? "branch_{$branchId}_payment_methods" : "business_{$businessId}_payment_methods";
@@ -212,7 +231,7 @@ class CashierController extends Controller
             }
         }
 
-        $cashierBranchId = (int)($request->header('X-Branch-Id') ?? $user->affiliate_id ?? $booking->affiliate_id);
+        $cashierBranchId = (int)($booking->affiliate_id ?? $tenantContext->getBranchId() ?? $user->affiliate_id);
         $activeShift = null;
         if ($request->filled('shift_id')) {
             $activeShift = \App\Models\CashDrawerShift::where('id', $request->shift_id)
@@ -507,14 +526,25 @@ class CashierController extends Controller
         $businessId = $tenantContext->getBusinessId();
         $isSuperAdmin = $user && $user->isSuperAdmin();
 
-        $tx = PaymentTransaction::with([
-            'paymentMethod',
-            'booking.customer',
-            'booking.items.asset.model',
-            'booking.affiliate',
-            'booking.voucher',
-            'processedBy',
-        ])->where('id', $id)->orWhere('receipt_number', $id)->firstOrFail();
+        $txQuery = PaymentTransaction::withoutGlobalScope(\App\Scopes\TenantScope::class)
+            ->with([
+                'paymentMethod',
+                'booking' => fn ($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class),
+                'booking.customer',
+                'booking.items.asset.model',
+                'booking.affiliate' => fn ($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class),
+                'booking.voucher' => fn ($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class),
+                'processedBy',
+            ])
+            ->where(function ($q) use ($id) {
+                $q->where('id', $id)->orWhere('receipt_number', $id);
+            });
+
+        if ($businessId && !$isSuperAdmin && !$user?->isPlatformAdmin()) {
+            $txQuery->where('business_id', $businessId);
+        }
+
+        $tx = $txQuery->firstOrFail();
 
         // Enforce business isolation
         if ($businessId && $tx->business_id && (int)$tx->business_id !== (int)$businessId && !$isSuperAdmin && !$user->isPlatformAdmin()) {
@@ -610,12 +640,7 @@ class CashierController extends Controller
 
         $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
         $isOwner = $member ? $member->isOwner() : ($isSuperAdmin || ($user && $user->isPlatformAdmin()));
-        $isCentralBranchStaff = false;
-        if ($user && $user->affiliate_id) {
-            $userAffiliate = \App\Models\Affiliate::find($user->affiliate_id);
-            $isCentralBranchStaff = (bool)($userAffiliate?->is_central ?? false);
-        }
-        $canAccessConsolidated = $isOwner || $isSuperAdmin || $isCentralBranchStaff;
+        $canAccessConsolidated = $tenantContext->canAccessConsolidated() || $isOwner || $isSuperAdmin;
 
         // Resolve requested branch from query parameter or header
         $isAllBranches = $request->boolean('all_branches')
@@ -1093,9 +1118,19 @@ class CashierController extends Controller
         $tenantContext = app(TenantContext::class);
         $businessId = $tenantContext->getBusinessId() ?? $user->current_business_id ?? $user->business_id;
 
-        $transaction = PaymentTransaction::where('id', $id)
+        $transaction = PaymentTransaction::with('booking')
+            ->where('id', $id)
             ->where('business_id', $businessId)
             ->firstOrFail();
+
+        $txBranchId = $transaction->branch_id ?? $transaction->booking?->affiliate_id;
+        if ($tenantContext->isBranchRestricted() && (!$txBranchId || !$tenantContext->canAccessBranch((int)$txBranchId))) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Anda tidak memiliki hak akses untuk membatalkan transaksi cabang lain.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
 
         if ($transaction->status === 'void') {
             return response()->json([
@@ -1105,12 +1140,12 @@ class CashierController extends Controller
         }
 
         $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
-        $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->role === 'admin') : ($user->isSuperAdmin() || $user->isOwner());
+        $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->role === 'admin') : ($user->isSuperAdmin() || $user->isPlatformAdmin());
 
         $voidedByUserId = $user->id;
 
         if (!$isOwnerOrAdmin) {
-            $branchId = $transaction->branch_id ?? $user->affiliate_id;
+            $branchId = $txBranchId ?? $user->affiliate_id;
             $matchingManager = ManagerPinVerificationService::verify(
                 $user,
                 $request->manager_pin,

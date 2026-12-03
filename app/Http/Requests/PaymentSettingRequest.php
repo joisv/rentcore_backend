@@ -28,6 +28,13 @@ class PaymentSettingRequest extends FormRequest
         if ($businessId) {
             $membership = $user->getBusinessMembership($businessId);
             if ($membership && in_array(strtolower($membership->role), ['owner', 'admin'])) {
+                if ($tenantContext->isBranchRestricted()) {
+                    $rawBranch = $this->input('branch_id') ?? $this->header('X-Branch-Id');
+                    if ($rawBranch === null || $rawBranch === '' || in_array((string) $rawBranch, ['all', 'null', '-1'], true)) {
+                        return false;
+                    }
+                    return $tenantContext->canAccessBranch((int) $rawBranch);
+                }
                 return true;
             }
         }
@@ -134,8 +141,19 @@ class PaymentSettingRequest extends FormRequest
      */
     public function rules(): array
     {
+        $businessId = app(TenantContext::class)->getBusinessId();
+
         return [
-            'branch_id' => 'sometimes|nullable|integer|exists:affiliates,id',
+            'branch_id' => [
+                'sometimes',
+                'nullable',
+                'integer',
+                \Illuminate\Validation\Rule::exists('affiliates', 'id')->where(function ($q) use ($businessId) {
+                    if ($businessId) {
+                        $q->where('business_id', $businessId);
+                    }
+                }),
+            ],
             'ewallet_enabled' => 'sometimes|nullable|boolean',
             'wallet_enable' => 'sometimes|nullable|boolean',
             'wallet_enabled' => 'sometimes|nullable|boolean',

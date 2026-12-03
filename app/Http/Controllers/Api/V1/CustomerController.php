@@ -77,11 +77,13 @@ class CustomerController extends Controller
             $bq->latest()->take(3);
         }])
         ->withCount('bookings')
-        ->where('phone', $queryStr)
-        ->orWhere('phone', 'like', "%{$queryStr}%")
-        ->orWhereHas('identities', function ($iq) use ($queryStr) {
-            $iq->where('identity_number', $queryStr)
-              ->orWhere('identity_number', 'like', "%{$queryStr}%");
+        ->where(function ($q) use ($queryStr) {
+            $q->where('phone', $queryStr)
+              ->orWhere('phone', 'like', "%{$queryStr}%")
+              ->orWhereHas('identities', function ($iq) use ($queryStr) {
+                  $iq->where('identity_number', $queryStr)
+                    ->orWhere('identity_number', 'like', "%{$queryStr}%");
+              });
         })
         ->first();
 
@@ -246,27 +248,15 @@ class CustomerController extends Controller
 
             if (!empty($managerPin)) {
                 $branchId = $tenantContext->getBranchId() ?? $user->affiliate_id;
-                $managers = \App\Models\User::where(function ($q) use ($branchId, $businessId) {
-                    if ($branchId) {
-                        $q->where('affiliate_id', $branchId);
-                    }
-                    if ($businessId) {
-                        $q->orWhereHas('businessMembers', function ($bm) use ($businessId) {
-                            $bm->where('business_id', $businessId)->whereIn('role', ['owner', 'admin']);
-                        });
-                    }
-                })
-                ->whereNotNull('manager_override_pin')
-                ->get();
-
-                $matchingManager = $managers->first(fn($mgr) => password_verify($managerPin, $mgr->manager_override_pin));
-                if (!$matchingManager) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'PIN Manager tidak valid.',
-                        'code' => 'INVALID_PIN',
-                    ], 422);
-                }
+                \App\Services\ManagerPinVerificationService::verify(
+                    $user,
+                    (string) $managerPin,
+                    $businessId ? (int) $businessId : null,
+                    $branchId ? (int) $branchId : null,
+                    'PIN Manager tidak valid.',
+                    $request->ip(),
+                    'CustomerBlacklist'
+                );
             }
         }
 

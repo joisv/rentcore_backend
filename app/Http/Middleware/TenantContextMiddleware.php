@@ -114,77 +114,153 @@ class TenantContextMiddleware
         }
 
         // Resolve branch context (affiliate)
-        $isAllBranches = $request->boolean('all_branches') || $request->get('branch_id') === 'all' || $request->get('branch_id') === '-1';
+        $isAllBranches = $request->boolean('all_branches')
+            || in_array((string) $request->get('branch_id'), ['all', '-1'], true);
         $rawHeaderBranch = $request->header('X-Branch-Id');
-        $effectiveHeaderBranch = ($rawHeaderBranch !== null && $rawHeaderBranch !== '') ? $rawHeaderBranch : null;
-        $branchId = $isAllBranches ? null : ($effectiveHeaderBranch ?? $request->get('branch_id') ?? ($request->isMethod('GET') ? $request->get('affiliate_id') : null));
-        $branch = null;
-        $isBranchRestricted = false;
+        $trimmedHeaderBranch = $rawHeaderBranch !== null ? trim((string) $rawHeaderBranch) : '';
+        $hasHeaderBranch = $trimmedHeaderBranch !== '' && !in_array(strtolower($trimmedHeaderBranch), ['null', 'all', '-1'], true);
 
-        if ($member && $member->isStaff()) {
-            $allowedBranches = $member->branchMembers()->pluck('affiliate_id')->map(fn($id) => (int)$id)->toArray();
-            if (empty($allowedBranches) && $user->affiliate_id) {
-                $allowedBranches = [(int)$user->affiliate_id];
+        // Determine branch restriction & allowed branches for non-owners
+        $isBranchRestricted = false;
+        $allowedBranches = [];
+        $isSuperOrPlatform = $user->isPlatformAdmin() || $user->isSuperAdmin();
+
+        if ($member && !$member->isOwner() && !$isSuperOrPlatform) {
+            $assigned = $member->branchMembers()
+                ->whereHas('branch', fn ($bq) => $bq->withoutGlobalScopes()->where('business_id', $business->id))
+                ->pluck('affiliate_id')
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+
+            if (empty($assigned) && $user->affiliate_id && $legacyAffiliateMatches) {
+                $assigned = [(int) $user->affiliate_id];
             }
-            if (!empty($allowedBranches)) {
-                $isBranchRestricted = true;
-                if ($branchId && !in_array((int)$branchId, $allowedBranches)) {
+
+            if ($member->isStaff()) {
+                if (empty($assigned)) {
                     return response()->json([
                         'success' => false,
-                        'message' => 'Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.',
-                        'code' => 'BRANCH_ACCESS_DENIED',
+                        'message' => 'Akses cabang ditolak. Akun staf Anda belum ditugaskan ke cabang manapun oleh Owner.',
+                        'code' => 'NO_BRANCH_ASSIGNMENT',
                     ], 403);
                 }
-                $branchId = $branchId ?? $allowedBranches[0];
-            } else {
+                $isBranchRestricted = true;
+                $allowedBranches = $assigned;
+            } elseif (!empty($assigned)) {
+                // Branch-assigned admin is restricted strictly to their assigned branch(es)
+                $isBranchRestricted = true;
+                $allowedBranches = $assigned;
+            }
+        } elseif (!$member && $legacyAffiliateMatches && !$isSuperOrPlatform && $user->role !== 'owner') {
+            $isBranchRestricted = true;
+            $allowedBranches = [(int) $user->affiliate_id];
+        }
+
+        // Strict X-Branch-Id header validation: any non-null X-Branch-Id MUST belong to active business
+        // AND be permitted for the authenticated user (even when all_branches=1 is also passed).
+        $headerBranchModel = null;
+        if ($hasHeaderBranch) {
+            if (!ctype_digit($trimmedHeaderBranch) || (int) $trimmedHeaderBranch <= 0) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Akses cabang ditolak. Akun staf Anda belum ditugaskan ke cabang manapun oleh Owner.',
-                    'code' => 'NO_BRANCH_ASSIGNMENT',
+                    'message' => 'Header X-Branch-Id tidak valid.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
                 ], 403);
             }
-        } elseif (!$member && $legacyAffiliateMatches && !$user->isPlatformAdmin() && !$user->isSuperAdmin()) {
-            $isBranchRestricted = true;
-            if ($branchId && (int)$branchId !== (int)$user->affiliate_id) {
+
+            $headerBranchId = (int) $trimmedHeaderBranch;
+            $headerBranchModel = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('id', $headerBranchId)
+                ->where('business_id', $business->id)
+                ->where('is_active', true)
+                ->first();
+
+            if (!$headerBranchModel) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Cabang tidak ditemukan dalam bisnis rental ini.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
+
+            if ($isBranchRestricted && !in_array($headerBranchId, $allowedBranches, true)) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.',
                     'code' => 'BRANCH_ACCESS_DENIED',
                 ], 403);
             }
-            $branchId = (int)$user->affiliate_id;
         }
 
-        if ($branchId) {
-            // TenantContext is not bound yet at this point, so the fail-closed TenantScope on
-            // Affiliate would always return null here. The query is explicitly constrained to the
-            // already-verified business (and branch access was validated above), so bypassing
-            // the scope is safe and required to resolve the branch context at all.
-            $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
-                ->where('id', $branchId)
-                ->where('business_id', $business->id)
-                ->where('is_active', true)
-                ->first();
+        // Validate explicit branch_id query/body param for branch-restricted users
+        // (except /transfers/recipients where branch_id specifies the destination branch to look up recipients).
+        $rawParamBranch = $request->input('branch_id');
+        $trimmedParamBranch = ($rawParamBranch !== null && !is_array($rawParamBranch)) ? trim((string) $rawParamBranch) : '';
+        $hasNumericParamBranch = $trimmedParamBranch !== '' && ctype_digit($trimmedParamBranch) && (int) $trimmedParamBranch > 0;
+        $isTransferRecipientsLookup = $request->isMethod('GET') && str_ends_with($request->path(), 'transfers/recipients');
 
-            if (!$branch && $isBranchRestricted) {
+        if ($isBranchRestricted && $hasNumericParamBranch && !$isTransferRecipientsLookup) {
+            if (!in_array((int) $trimmedParamBranch, $allowedBranches, true)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
+        }
+
+        // Resolve effective branch model for TenantContext
+        $branch = null;
+        if ($isBranchRestricted) {
+            $resolvedBranchId = $headerBranchModel?->id
+                ?? ($hasNumericParamBranch && !$isTransferRecipientsLookup ? (int) $trimmedParamBranch : null)
+                ?? $allowedBranches[0];
+
+            $branch = ($headerBranchModel && (int) $headerBranchModel->id === (int) $resolvedBranchId)
+                ? $headerBranchModel
+                : Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                    ->where('id', $resolvedBranchId)
+                    ->where('business_id', $business->id)
+                    ->where('is_active', true)
+                    ->first();
+
+            if (!$branch) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Cabang yang ditugaskan tidak ditemukan atau tidak aktif.',
                     'code' => 'BRANCH_ACCESS_DENIED',
                 ], 403);
             }
+        } elseif (!$isAllBranches) {
+            if ($headerBranchModel) {
+                $branch = $headerBranchModel;
+            } elseif ($hasNumericParamBranch && !$isTransferRecipientsLookup) {
+                $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                    ->where('id', (int) $trimmedParamBranch)
+                    ->where('business_id', $business->id)
+                    ->where('is_active', true)
+                    ->first();
+            } elseif ($request->isMethod('GET') && is_numeric($request->get('affiliate_id'))) {
+                $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                    ->where('id', (int) $request->get('affiliate_id'))
+                    ->where('business_id', $business->id)
+                    ->where('is_active', true)
+                    ->first();
+            }
         }
 
         $effectiveMember = $member ?? new BusinessMember([
             'business_id' => $business->id,
             'user_id' => $user->id,
-            'role' => ($legacyAffiliateMatches && !$user->isPlatformAdmin() && !$user->isSuperAdmin())
+            'role' => ($legacyAffiliateMatches && !$isSuperOrPlatform)
                 ? ($user->role === 'owner' ? 'owner' : 'staff')
                 : 'owner',
         ]);
 
         // Bind to TenantContext singleton
-        app(TenantContext::class)->set($business, $effectiveMember, $branch, $isBranchRestricted);
+        app(TenantContext::class)->set($business, $effectiveMember, $branch, $isBranchRestricted, $allowedBranches);
 
         return $next($request);
     }

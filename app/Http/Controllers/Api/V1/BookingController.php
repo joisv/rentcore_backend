@@ -54,11 +54,6 @@ class BookingController extends Controller
         $isSuperAdmin = $user && $user->isSuperAdmin();
         $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
         $isOwner = $member ? $member->isOwner() : ($isSuperAdmin || ($user && $user->isPlatformAdmin()));
-        $isCentralBranchStaff = false;
-        if ($user && $user->affiliate_id) {
-            $userAffiliate = \App\Models\Affiliate::find($user->affiliate_id);
-            $isCentralBranchStaff = (bool)($userAffiliate?->is_central ?? false);
-        }
 
         $query = Booking::with([
             'business',
@@ -100,7 +95,7 @@ class BookingController extends Controller
             ? (int)$rawBranchId
             : null;
 
-        $canAccessConsolidated = $isOwner || $isSuperAdmin || $isCentralBranchStaff;
+        $canAccessConsolidated = $tenantContext->canAccessConsolidated() || $isOwner || $isSuperAdmin;
 
         if (!$canAccessConsolidated) {
             if ($isAllBranches) {
@@ -263,19 +258,34 @@ class BookingController extends Controller
 
         if (!$request->filled('branch_id')) {
             $fallbackBranchId = $request->input('affiliate_id')
-                ?? $request->header('X-Branch-Id')
+                ?? ($request->header('X-Branch-Id') ?: null)
                 ?? $tenantContext->getBranchId()
-                ?? $request->user()?->affiliate_id;
+                ?? ($tenantContext->isBranchRestricted() ? $request->user()?->affiliate_id : null);
             if ($fallbackBranchId !== null && $fallbackBranchId !== '' && $fallbackBranchId !== 'null') {
                 $request->merge(['branch_id' => $fallbackBranchId]);
             }
+        }
+
+        if ($request->filled('unit_id') && !$request->filled('asset_unit_id') && !$request->filled('asset_ids')) {
+            $request->merge([
+                'asset_unit_id' => $request->input('unit_id'),
+                'asset_ids' => $isScheduled ? null : [(int) $request->input('unit_id')],
+            ]);
         }
 
         $request->validate([
             'is_scheduled' => 'nullable|boolean',
             'booking_mode' => 'nullable|in:direct,scheduled',
             'status' => 'nullable|in:rented,active,booked',
-            'customer_id' => 'nullable|integer|exists:customers,id',
+            'customer_id' => [
+                'nullable',
+                'integer',
+                \Illuminate\Validation\Rule::exists('customers', 'id')->where(function ($q) use ($businessId) {
+                    if ($businessId) {
+                        $q->where('business_id', $businessId);
+                    }
+                }),
+            ],
             'branch_id' => [
                 'required',
                 'integer',
@@ -295,8 +305,28 @@ class BookingController extends Controller
             'identity_number' => 'nullable|string|max:100',
             'identity_photo' => 'nullable',
             'identity_photo_base64' => 'nullable|string',
-            'asset_model_id' => 'nullable|integer|exists:asset_models,id',
-            'device_model_id' => 'nullable|integer|exists:asset_models,id',
+            'asset_model_id' => [
+                'nullable',
+                'integer',
+                \Illuminate\Validation\Rule::exists('asset_models', 'id')->where(function ($q) use ($businessId) {
+                    if ($businessId) {
+                        $q->where(function ($sub) use ($businessId) {
+                            $sub->where('business_id', $businessId)->orWhereNull('business_id');
+                        });
+                    }
+                }),
+            ],
+            'device_model_id' => [
+                'nullable',
+                'integer',
+                \Illuminate\Validation\Rule::exists('asset_models', 'id')->where(function ($q) use ($businessId) {
+                    if ($businessId) {
+                        $q->where(function ($sub) use ($businessId) {
+                            $sub->where('business_id', $businessId)->orWhereNull('business_id');
+                        });
+                    }
+                }),
+            ],
             'asset_unit_id' => 'nullable|integer|exists:assets,id',
             'asset_ids' => ($isScheduled ? 'nullable' : 'required') . '|array' . ($isScheduled ? '' : '|min:1'),
             'asset_ids.*' => 'integer|exists:assets,id',
@@ -1568,6 +1598,10 @@ class BookingController extends Controller
      */
     public function exchange(Request $request, int $id): JsonResponse
     {
+        if (!$request->filled('new_asset_id') && $request->filled('new_unit_id')) {
+            $request->merge(['new_asset_id' => $request->input('new_unit_id')]);
+        }
+
         $request->validate([
             'old_asset_id' => 'required|integer|exists:assets,id',
             'new_asset_id' => 'required|integer|exists:assets,id',

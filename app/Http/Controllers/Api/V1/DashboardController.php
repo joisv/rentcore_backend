@@ -38,8 +38,19 @@ class DashboardController extends Controller
         $targetBranchId = null;
 
         // Authorize branch scope
-        if ($user && ($isStaff || !$isOwner)) {
-            $allowedBranches = $user->getBranchIdsForBusiness($businessId);
+        if ($user && ($tenantContext->isBranchRestricted() || $isStaff || !$isOwner)) {
+            if ($isAllBranches) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat KPI konsolidasi seluruh cabang.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
+
+            $allowedBranches = $tenantContext->getAllowedBranchIds();
+            if (empty($allowedBranches)) {
+                $allowedBranches = $user->getBranchIdsForBusiness($businessId);
+            }
             if (empty($allowedBranches) && $user->affiliate_id) {
                 $allowedBranches = [(int)$user->affiliate_id];
             }

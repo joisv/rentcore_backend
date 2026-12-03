@@ -1127,7 +1127,9 @@ class BookingService
                 ]);
             }
 
-            if ((int) $targetAsset->affiliate_id !== (int) $lockedBooking->affiliate_id) {
+            if ((int) $targetAsset->affiliate_id !== (int) $lockedBooking->affiliate_id
+                || ($lockedBooking->business_id && (int) $targetAsset->business_id !== (int) $lockedBooking->business_id)
+            ) {
                 throw ValidationException::withMessages([
                     'asset_unit_id' => ['Unit fisik yang dipilih tidak berada di cabang booking ini.'],
                 ]);
@@ -2015,7 +2017,9 @@ class BookingService
         if (empty($affiliateId)) {
             $affiliateId = $tenantContext->getBranchId();
         }
-        if (empty($affiliateId) && !empty($cashier->affiliate_id)) {
+        // Only fall back to legacy user.affiliate_id when TenantContext is not active or user is branch-restricted
+        // (never silently fall back to Cabang Pusat when an Owner is in Consolidated mode).
+        if (empty($affiliateId) && (!$tenantContext->hasActiveBusiness() || $tenantContext->isBranchRestricted()) && !empty($cashier->affiliate_id)) {
             $affiliateId = $cashier->affiliate_id;
         }
 
@@ -2059,20 +2063,28 @@ class BookingService
         }
 
         if (!$cashier->isSuperAdmin()) {
-            if (!empty($cashier->affiliate_id) && (int) $cashier->affiliate_id !== (int) $affiliate->id) {
-                throw ValidationException::withMessages([
-                    'affiliate_id' => ['Akses cabang ditolak. Anda tidak berwenang untuk cabang ini.'],
-                ]);
-            }
-
             $member = $tenantContext->getMember() ?? BusinessMember::where('business_id', $businessId)
                 ->where('user_id', $cashier->id)
                 ->where('is_active', true)
                 ->first();
 
-            if ($member && $member->isStaff()) {
-                $allowedBranches = $member->branchMembers()->pluck('affiliate_id')->toArray();
-                if (!empty($allowedBranches) && !in_array((int) $affiliate->id, $allowedBranches)) {
+            $isOwner = $member ? $member->isOwner() : ($cashier->role === 'owner');
+
+            if (!$isOwner && !empty($cashier->affiliate_id) && !$tenantContext->canAccessBranch((int) $affiliate->id)) {
+                throw ValidationException::withMessages([
+                    'affiliate_id' => ['Akses cabang ditolak. Anda tidak berwenang untuk cabang ini.'],
+                ]);
+            }
+
+            if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int) $affiliate->id)) {
+                throw ValidationException::withMessages([
+                    'affiliate_id' => ['Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.'],
+                ]);
+            }
+
+            if ($member && !$member->isOwner()) {
+                $allowedBranches = $member->branchMembers()->pluck('affiliate_id')->map(fn ($id) => (int) $id)->toArray();
+                if (!empty($allowedBranches) && !in_array((int) $affiliate->id, $allowedBranches, true)) {
                     throw ValidationException::withMessages([
                         'affiliate_id' => ['Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.'],
                     ]);

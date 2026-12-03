@@ -20,14 +20,34 @@ class TenantScope implements Scope
         if ($context->hasActiveBusiness()) {
             $builder->where($table . '.business_id', $context->getBusinessId());
 
-            if ($context->isBranchRestricted() && in_array('affiliate_id', $model->getFillable())) {
-                if ($model instanceof \App\Models\Voucher) {
-                    $builder->where(function ($q) use ($table, $context) {
-                        $q->whereNull($table . '.affiliate_id')
-                          ->orWhere($table . '.affiliate_id', $context->getBranchId());
+            if ($context->isBranchRestricted()) {
+                $branchId = $context->getBranchId();
+                $fillable = $model->getFillable();
+
+                if ($model instanceof \App\Models\InventoryTransfer) {
+                    $builder->where(function ($q) use ($table, $branchId) {
+                        $q->where($table . '.from_affiliate_id', $branchId)
+                          ->orWhere($table . '.to_affiliate_id', $branchId);
                     });
-                } else {
-                    $builder->where($table . '.affiliate_id', $context->getBranchId());
+                } elseif ($model instanceof \App\Models\PaymentTransaction) {
+                    $builder->where(function ($q) use ($table, $branchId) {
+                        $q->where($table . '.branch_id', $branchId)
+                          ->orWhere(function ($fallback) use ($table, $branchId) {
+                              $fallback->whereNull($table . '.branch_id')
+                                       ->whereHas('booking', fn ($bq) => $bq->where('affiliate_id', $branchId));
+                          });
+                    });
+                } elseif (in_array('affiliate_id', $fillable, true)) {
+                    if ($model instanceof \App\Models\Voucher) {
+                        $builder->where(function ($q) use ($table, $branchId) {
+                            $q->whereNull($table . '.affiliate_id')
+                              ->orWhere($table . '.affiliate_id', $branchId);
+                        });
+                    } else {
+                        $builder->where($table . '.affiliate_id', $branchId);
+                    }
+                } elseif (in_array('branch_id', $fillable, true)) {
+                    $builder->where($table . '.branch_id', $branchId);
                 }
             }
             return;

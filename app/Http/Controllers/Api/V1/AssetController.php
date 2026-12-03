@@ -91,17 +91,13 @@ class AssetController extends Controller
             }
 
             $user = $request->user();
-            if ($user && $tenantContext->isStaff()) {
-                $member = $tenantContext->getMember();
-                if ($member) {
-                    $allowedBranches = $member->branchMembers()->pluck('affiliate_id')->map(fn ($id) => (int) $id)->toArray();
-                    if (!empty($allowedBranches) && !in_array($branchId, $allowedBranches, true)) {
-                        return [null, response()->json([
-                            'success' => false,
-                            'message' => 'Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.',
-                            'code' => 'BRANCH_ACCESS_DENIED',
-                        ], 403)];
-                    }
+            if ($user && $tenantContext->isBranchRestricted()) {
+                if (!$tenantContext->canAccessBranch($branchId)) {
+                    return [null, response()->json([
+                        'success' => false,
+                        'message' => 'Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.',
+                        'code' => 'BRANCH_ACCESS_DENIED',
+                    ], 403)];
                 }
             }
         }
@@ -384,34 +380,40 @@ class AssetController extends Controller
             ], 403);
         }
 
-        $affiliateId = $request->get('affiliate_id') 
-            ?? $request->header('X-Branch-Id') 
-            ?? $tenantContext->getBranchId();
+        $rawBranchInput = $request->get('branch_id')
+            ?? $request->get('affiliate_id')
+            ?? ($request->header('X-Branch-Id') ?: null)
+            ?? ($tenantContext->isBranchRestricted() ? $tenantContext->getBranchId() : null);
 
-        if (empty($affiliateId)) {
-            $defaultBranch = $businessId
-                ? \App\Models\Affiliate::where('business_id', $businessId)
-                    ->where('is_active', true)
-                    ->orderBy('is_central', 'desc')
-                    ->first()
-                : null;
-            $affiliateId = $defaultBranch?->id ?? $user->affiliate_id;
+        if ($rawBranchInput === 'all' || $rawBranchInput === '-1' || $request->boolean('all_branches')) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Cabang aktif wajib dipilih untuk mendaftarkan unit inventaris.',
+                'code' => 'BRANCH_REQUIRED',
+            ], 422);
         }
 
-        // Branch authorization check for staff: staff can only register into their own assigned branch
-        if (!$isOwnerOrAdmin && $user && !$user->isSuperAdmin()) {
-            $allowedBranches = $member ? $member->branchMembers()->pluck('affiliate_id')->map(fn($b) => (int)$b)->toArray() : [];
+        $affiliateId = ($rawBranchInput !== null && $rawBranchInput !== '' && $rawBranchInput !== 'null')
+            ? (int) $rawBranchInput
+            : null;
+
+        // Branch authorization check for branch-restricted staff & admins
+        if ($user && !$user->isSuperAdmin() && ($tenantContext->isBranchRestricted() || !$isOwnerOrAdmin)) {
+            $allowedBranches = $tenantContext->getAllowedBranchIds();
+            if (empty($allowedBranches)) {
+                $allowedBranches = $member ? $member->branchMembers()->pluck('affiliate_id')->map(fn($b) => (int)$b)->toArray() : [];
+            }
             if (empty($allowedBranches) && $user->affiliate_id) {
                 $allowedBranches = [(int)$user->affiliate_id];
             }
-            if ($affiliateId && !in_array((int)$affiliateId, $allowedBranches, true)) {
+            if (!empty($allowedBranches) && !in_array((int)$affiliateId, $allowedBranches, true)) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Akses cabang ditolak. Anda tidak berwenang mendaftarkan unit di cabang ini.',
                     'code' => 'BRANCH_ACCESS_DENIED',
                 ], 403);
             }
-            if (empty($allowedBranches)) {
+            if (!$isOwnerOrAdmin && empty($allowedBranches)) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Akun Anda belum ditugaskan ke cabang manapun untuk mendaftarkan unit inventaris.',
@@ -474,6 +476,14 @@ class AssetController extends Controller
             'hourly_late_fee' => 'nullable|numeric|min:0',
             'notes' => 'nullable|string',
         ]);
+
+        if (empty($affiliateId)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Cabang aktif wajib dipilih untuk mendaftarkan unit inventaris.',
+                'code' => 'BRANCH_REQUIRED',
+            ], 422);
+        }
 
         $requiresApproval = !$isOwner && $registrationPolicy === 'require_owner_approval';
         $initialStatus = $requiresApproval ? 'pending_approval' : 'ready';
@@ -676,19 +686,13 @@ class AssetController extends Controller
         $businessId = $asset->business_id ?? $tenantContext->getBusinessId();
         $user = $request->user();
 
-        // 1. Enforce branch authorization for staff
-        if ($user && $tenantContext->isStaff()) {
-            $member = $tenantContext->getMember();
-            if ($member) {
-                $allowedBranches = $member->branchMembers()->pluck('affiliate_id')->map(fn($b) => (int)$b)->toArray();
-                if (!empty($allowedBranches) && !in_array((int)$asset->affiliate_id, $allowedBranches)) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Akses cabang ditolak. Anda tidak berwenang mengedit unit di cabang ini.',
-                        'code' => 'BRANCH_ACCESS_DENIED',
-                    ], 403);
-                }
-            }
+        // 1. Enforce branch authorization for branch-restricted staff & admins
+        if ($user && $tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int)$asset->affiliate_id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda tidak berwenang mengedit unit di cabang ini.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
         }
 
         // 2. Prevent reassignment of business_id or affiliate_id through edit request
@@ -948,15 +952,12 @@ class AssetController extends Controller
         }
 
         // 2. Branch authorization check if user is branch-constrained
-        if ($user && $tenantContext->isStaff()) {
-            $allowedBranches = $member ? $member->branchMembers()->pluck('affiliate_id')->map(fn($b) => (int)$b)->toArray() : [];
-            if (!empty($allowedBranches) && !in_array((int)$asset->affiliate_id, $allowedBranches)) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Akses cabang ditolak. Anda tidak berwenang mengelola unit di cabang ini.',
-                    'code' => 'BRANCH_ACCESS_DENIED',
-                ], 403);
-            }
+        if ($user && $tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int)$asset->affiliate_id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda tidak berwenang mengelola unit di cabang ini.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
         }
 
         // 3. Operational status checks
@@ -1102,33 +1103,47 @@ class AssetController extends Controller
             ], 403);
         }
 
-        $affiliateId = $request->get('branch_id')
+        $rawBranchInput = $request->get('branch_id')
             ?? $request->get('affiliate_id')
-            ?? $request->header('X-Branch-Id')
-            ?? $tenantContext->getBranchId();
+            ?? ($request->header('X-Branch-Id') ?: null)
+            ?? ($tenantContext->isBranchRestricted() ? $tenantContext->getBranchId() : null);
 
-        if (empty($affiliateId)) {
-            $defaultBranch = \App\Models\Affiliate::withoutGlobalScopes()
-                ->where('business_id', $businessId)
-                ->where('is_active', true)
-                ->orderBy('is_central', 'desc')
-                ->first();
-            $affiliateId = $defaultBranch?->id ?? $user?->affiliate_id;
+        if ($rawBranchInput === 'all' || $rawBranchInput === '-1' || $request->boolean('all_branches')) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Cabang aktif wajib dipilih untuk melakukan impor inventaris massal.',
+                'code' => 'BRANCH_REQUIRED',
+            ], 422);
         }
 
-        if (!$isOwnerOrAdmin && $user && !$user->isSuperAdmin()) {
-            $allowedBranches = $member ? $member->branchMembers()->pluck('affiliate_id')->map(fn ($b) => (int) $b)->toArray() : [];
+        $affiliateId = ($rawBranchInput !== null && $rawBranchInput !== '' && $rawBranchInput !== 'null')
+            ? (int) $rawBranchInput
+            : null;
+
+        if (empty($affiliateId)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Cabang aktif wajib dipilih untuk melakukan impor inventaris massal.',
+                'code' => 'BRANCH_REQUIRED',
+            ], 422);
+        }
+
+        if ($user && !$user->isSuperAdmin() && ($tenantContext->isBranchRestricted() || !$isOwnerOrAdmin)) {
+            $allowedBranches = $tenantContext->getAllowedBranchIds();
+            if (empty($allowedBranches)) {
+                $allowedBranches = $member ? $member->branchMembers()->pluck('affiliate_id')->map(fn ($b) => (int) $b)->toArray() : [];
+            }
             if (empty($allowedBranches) && $user->affiliate_id) {
                 $allowedBranches = [(int) $user->affiliate_id];
             }
-            if ($affiliateId && !in_array((int) $affiliateId, $allowedBranches, true)) {
+            if (!empty($allowedBranches) && !in_array((int) $affiliateId, $allowedBranches, true)) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Akses cabang ditolak. Anda tidak berwenang mendaftarkan unit di cabang ini.',
                     'code' => 'BRANCH_ACCESS_DENIED',
                 ], 403);
             }
-            if (empty($allowedBranches)) {
+            if (!$isOwnerOrAdmin && empty($allowedBranches)) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Akun Anda belum ditugaskan ke cabang manapun untuk mendaftarkan unit inventaris.',

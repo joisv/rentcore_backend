@@ -193,6 +193,14 @@ class PosRevenueConsolidationTest extends TestCase
 
         Sanctum::actingAs($this->mainStaffA);
 
+        $this->withHeader('X-Business-Id', (string)$this->businessA->id)
+            ->withHeader('X-Branch-Id', (string)$this->mainBranchA->id)
+            ->postJson('/api/v1/cashier/shift/open', [
+                'opening_cash_float' => 100000,
+                'branch_id' => $this->mainBranchA->id,
+            ])
+            ->assertStatus(201);
+
         $response = $this->withHeader('X-Business-Id', (string)$this->businessA->id)
             ->withHeader('X-Branch-Id', (string)$this->mainBranchA->id)
             ->postJson('/api/v1/cashier/pay', [
@@ -307,14 +315,22 @@ class PosRevenueConsolidationTest extends TestCase
         $this->assertEquals(0, $westBranchStat['cash_revenue']);
         $this->assertEquals(400000, $westBranchStat['non_cash_revenue']);
 
-        // 2. Main Store Staff also can access consolidated view
+        // 2. Main Store Staff (non-owner) is restricted to their assigned branch and denied consolidated access
         Sanctum::actingAs($this->mainStaffA);
         $respMainStaff = $this->withHeader('X-Business-Id', (string)$this->businessA->id)
             ->getJson('/api/v1/cashier/closing-summary');
 
         $respMainStaff->assertOk()
-            ->assertJsonPath('data.is_consolidated', true)
-            ->assertJsonPath('data.total_revenue', 1000000);
+            ->assertJsonPath('data.is_consolidated', false)
+            ->assertJsonPath('data.branch_id', $this->mainBranchA->id)
+            ->assertJsonPath('data.total_revenue', 600000)
+            ->assertJsonPath('data.total_transactions', 1);
+
+        $respMainStaffConsolidated = $this->withHeader('X-Business-Id', (string)$this->businessA->id)
+            ->getJson('/api/v1/cashier/closing-summary?all_branches=1');
+
+        $respMainStaffConsolidated->assertStatus(403)
+            ->assertJsonPath('code', 'BRANCH_ACCESS_DENIED');
 
         // 3. Satellite Branch Staff is restricted to their branch only
         Sanctum::actingAs($this->branchStaffA2);

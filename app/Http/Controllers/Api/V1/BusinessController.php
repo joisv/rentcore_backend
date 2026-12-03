@@ -977,6 +977,14 @@ class BusinessController extends Controller
             ->where('business_id', $businessId)
             ->findOrFail($branchId);
 
+        if ($context->isBranchRestricted() && !$context->canAccessBranch((int) $branch->id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda hanya dapat mengubah cabang yang ditugaskan.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
+
         $validated = $request->validate([
             'name' => 'required|string|max:150',
             'code' => 'required|string|max:10',
@@ -1334,28 +1342,80 @@ class BusinessController extends Controller
             'branch_id' => 'nullable|integer',
         ]);
 
-        $targetMember = BusinessMember::with('user')
+        $targetMember = BusinessMember::with(['user', 'branchMembers'])
             ->where('business_id', $businessId)
             ->where('id', $memberId)
             ->firstOrFail();
+
+        $targetBranchId = !empty($validated['branch_id'])
+            ? (int) $validated['branch_id']
+            : ($request->header('X-Branch-Id') && is_numeric($request->header('X-Branch-Id'))
+                ? (int) $request->header('X-Branch-Id')
+                : null);
+
+        if ($targetBranchId !== null) {
+            $branchExists = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('id', $targetBranchId)
+                ->where('business_id', $businessId)
+                ->exists();
+            if (!$branchExists) {
+                throw ValidationException::withMessages([
+                    'branch_id' => ['Cabang tidak valid untuk bisnis rental ini.'],
+                ]);
+            }
+
+            if ($context->isBranchRestricted() && !$context->canAccessBranch($targetBranchId)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Anda tidak berwenang mengatur PIN untuk cabang ini.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
+
+            // Validate member belongs to target branch when member already has branch assignments (non-owners)
+            if (!$targetMember->isOwner()) {
+                $memberBranchIds = $targetMember->branchMembers
+                    ->pluck('affiliate_id')
+                    ->map(fn ($b) => (int) $b)
+                    ->all();
+                if (empty($memberBranchIds) && $targetMember->user?->affiliate_id) {
+                    $legacyBelongs = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                        ->where('id', $targetMember->user->affiliate_id)
+                        ->where('business_id', $businessId)
+                        ->exists();
+                    if ($legacyBelongs) {
+                        $memberBranchIds = [(int) $targetMember->user->affiliate_id];
+                    }
+                }
+
+                if (!empty($memberBranchIds) && !in_array($targetBranchId, $memberBranchIds, true)) {
+                    throw ValidationException::withMessages([
+                        'member_id' => ['Anggota staf ini tidak ditugaskan pada cabang yang dipilih.'],
+                    ]);
+                }
+
+                if (empty($memberBranchIds)) {
+                    BranchMember::firstOrCreate([
+                        'business_member_id' => $targetMember->id,
+                        'affiliate_id' => $targetBranchId,
+                    ]);
+                }
+            }
+        } elseif ($context->isBranchRestricted()) {
+            $memberBranchIds = $targetMember->branchMembers->pluck('affiliate_id')->map(fn ($b) => (int) $b)->all();
+            if (empty(array_intersect($memberBranchIds, $context->getAllowedBranchIds()))) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Anggota staf berada di cabang lain.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
+        }
 
         $pinString = (string) $validated['pin'];
         $targetUser = $targetMember->user;
         $targetUser->manager_override_pin = Hash::make($pinString);
         $targetUser->save();
-
-        if (!empty($validated['branch_id'])) {
-            $branchExists = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
-                ->where('id', (int) $validated['branch_id'])
-                ->where('business_id', $businessId)
-                ->exists();
-            if ($branchExists) {
-                BranchMember::firstOrCreate([
-                    'business_member_id' => $targetMember->id,
-                    'affiliate_id' => (int) $validated['branch_id'],
-                ]);
-            }
-        }
 
         AuditLogService::log(
             $user,
@@ -1392,10 +1452,21 @@ class BusinessController extends Controller
             ], 403);
         }
 
-        $targetMember = BusinessMember::with('user')
+        $targetMember = BusinessMember::with(['user', 'branchMembers'])
             ->where('business_id', $businessId)
             ->where('id', $memberId)
             ->firstOrFail();
+
+        if ($context->isBranchRestricted()) {
+            $memberBranchIds = $targetMember->branchMembers->pluck('affiliate_id')->map(fn ($b) => (int) $b)->all();
+            if (empty(array_intersect($memberBranchIds, $context->getAllowedBranchIds()))) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Anggota staf berada di cabang lain.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
+        }
 
         $targetUser = $targetMember->user;
         $targetUser->manager_override_pin = null;
@@ -1440,6 +1511,14 @@ class BusinessController extends Controller
             ], 403);
         }
 
+        if ($context->isBranchRestricted() && !$context->canAccessBranch((int) $branch->id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
+
         return response()->json([
             'success' => true,
             'data' => $branch->getBookingRules(),
@@ -1468,6 +1547,14 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner atau Admin yang berwenang mengubah aturan booking cabang.',
+            ], 403);
+        }
+
+        if ($context->isBranchRestricted() && !$context->canAccessBranch((int) $branch->id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda hanya dapat mengubah aturan booking cabang yang ditugaskan.',
+                'code' => 'BRANCH_ACCESS_DENIED',
             ], 403);
         }
 

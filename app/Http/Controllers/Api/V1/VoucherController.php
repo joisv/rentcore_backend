@@ -376,10 +376,28 @@ class VoucherController extends Controller
         ]);
 
         $tenantContext = app(\App\Tenancy\TenantContext::class);
-        $affiliateId = $request->input('affiliate_id') 
-            ?? $request->input('branch_id') 
-            ?? $tenantContext->getBranchId() 
-            ?? $request->user()->affiliate_id;
+        $businessId = $tenantContext->getBusinessId();
+        $affiliateId = $request->input('affiliate_id')
+            ?? $request->input('branch_id')
+            ?? $tenantContext->getBranchId()
+            ?? ($tenantContext->isBranchRestricted() ? $request->user()->affiliate_id : null);
+
+        if ($affiliateId !== null && $affiliateId !== '') {
+            $affiliateIdInt = (int) $affiliateId;
+            if ($businessId) {
+                $validBranch = \App\Models\Affiliate::withoutGlobalScopes()
+                    ->where('id', $affiliateIdInt)
+                    ->where('business_id', $businessId)
+                    ->exists();
+                if (!$validBranch) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Cabang tidak valid untuk bisnis rental ini.',
+                        'code' => 'INVALID_BRANCH',
+                    ], 422);
+                }
+            }
+        }
 
         $result = $this->voucherService->validateVoucher(
             $request->code,
@@ -400,7 +418,7 @@ class VoucherController extends Controller
     public function printSlip(Request $request, string $code): JsonResponse
     {
         $voucher = Voucher::where('code', trim($code))->firstOrFail();
-        $affiliate = $request->user()->affiliate;
+        $affiliate = app(\App\Tenancy\TenantContext::class)->getBranch() ?? $request->user()->affiliate;
 
         $slipPayload = $this->voucherService->generateThermalSlipPayload($voucher, $affiliate);
 

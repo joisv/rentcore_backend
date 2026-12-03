@@ -42,6 +42,22 @@ class TransferController extends Controller
 
         $isOwner = $membership ? $membership->isOwner() : false;
         $userBranchIds = $user->getBranchIdsForBusiness($businessId);
+        $isAllBranches = $request->boolean('all_branches')
+            || in_array((string) $request->get('branch_id'), ['all', '-1'], true);
+
+        if ($tenantContext->isBranchRestricted() && $isAllBranches) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat mutasi seluruh cabang.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
+
+        $activeBranchId = $isAllBranches
+            ? null
+            : ($request->filled('branch_id') && is_numeric($request->get('branch_id'))
+                ? (int) $request->get('branch_id')
+                : $tenantContext->getBranchId());
 
         $query = InventoryTransfer::with([
             'asset.model.category',
@@ -55,7 +71,7 @@ class TransferController extends Controller
         ]);
 
         // Non-owners can only see transfers for their assigned branches or transfers they created/received
-        if (!$isOwner) {
+        if (!$isOwner && $tenantContext->isBranchRestricted()) {
             $query->where(function ($q) use ($user, $userBranchIds) {
                 if (!empty($userBranchIds)) {
                     $q->whereIn('from_affiliate_id', $userBranchIds)
@@ -64,13 +80,19 @@ class TransferController extends Controller
                 $q->orWhere('sent_by', $user->id)
                   ->orWhere('recipient_id', $user->id);
             });
+        } elseif ($activeBranchId !== null) {
+            $query->where(function ($q) use ($activeBranchId) {
+                $q->where('from_affiliate_id', $activeBranchId)
+                  ->orWhere('to_affiliate_id', $activeBranchId);
+            });
         }
 
+        $directionBranchIds = $activeBranchId !== null ? [$activeBranchId] : $userBranchIds;
         if ($request->has('direction')) {
-            if ($request->get('direction') === 'outbound' && !empty($userBranchIds)) {
-                $query->whereIn('from_affiliate_id', $userBranchIds);
-            } elseif ($request->get('direction') === 'inbound' && !empty($userBranchIds)) {
-                $query->whereIn('to_affiliate_id', $userBranchIds);
+            if ($request->get('direction') === 'outbound' && !empty($directionBranchIds)) {
+                $query->whereIn('from_affiliate_id', $directionBranchIds);
+            } elseif ($request->get('direction') === 'inbound' && !empty($directionBranchIds)) {
+                $query->whereIn('to_affiliate_id', $directionBranchIds);
             }
         }
 
@@ -183,12 +205,39 @@ class TransferController extends Controller
         $isOwner = $membership ? $membership->isOwner() : false;
         $userBranchIds = $user->getBranchIdsForBusiness($businessId);
 
+        if (!$request->filled('to_affiliate_id') && $request->filled('to_branch_id')) {
+            $request->merge(['to_affiliate_id' => $request->input('to_branch_id')]);
+        }
+
         $validated = $request->validate([
             'asset_id' => 'required|integer',
+            'from_branch_id' => 'nullable|integer',
+            'from_affiliate_id' => 'nullable|integer',
             'to_affiliate_id' => 'required|integer',
             'recipient_id' => 'required|string',
             'notes' => 'nullable|string|max:500',
         ]);
+
+        $explicitFromBranchId = $validated['from_branch_id'] ?? $validated['from_affiliate_id'] ?? null;
+        if ($explicitFromBranchId !== null) {
+            $fromBranchValid = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $businessId)
+                ->where('id', (int) $explicitFromBranchId)
+                ->where('is_active', true)
+                ->exists();
+            if (!$fromBranchValid) {
+                throw ValidationException::withMessages([
+                    'from_branch_id' => ['Cabang asal mutasi tidak valid untuk bisnis rental ini.'],
+                ]);
+            }
+            if (!$isOwner && !in_array((int) $explicitFromBranchId, array_map('intval', $userBranchIds), true)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Anda tidak memiliki akses untuk memutasi aset dari cabang asal ini.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
+        }
 
         $toAffiliate = Affiliate::where('business_id', $businessId)
             ->where('id', $validated['to_affiliate_id'])
@@ -202,7 +251,7 @@ class TransferController extends Controller
             ]);
         }
 
-        $transfer = DB::transaction(function () use ($validated, $user, $isOwner, $userBranchIds, $toAffiliate, $recipient, $businessId, $request) {
+        $transfer = DB::transaction(function () use ($validated, $user, $isOwner, $userBranchIds, $toAffiliate, $recipient, $businessId, $request, $explicitFromBranchId) {
             // Lock asset strictly within the current business context
             $asset = Asset::where('business_id', $businessId)
                 ->where('id', $validated['asset_id'])
@@ -215,7 +264,13 @@ class TransferController extends Controller
                 ]);
             }
 
-            $fromAffiliateId = $asset->affiliate_id;
+            $fromAffiliateId = (int) $asset->affiliate_id;
+
+            if ($explicitFromBranchId !== null && $fromAffiliateId !== (int) $explicitFromBranchId) {
+                throw ValidationException::withMessages([
+                    'from_branch_id' => ['Perangkat tidak berada di cabang asal yang ditentukan.'],
+                ]);
+            }
 
             if (!$isOwner && !in_array($fromAffiliateId, $userBranchIds)) {
                 throw ValidationException::withMessages([

@@ -12,13 +12,24 @@ class TenantContext
     protected ?Affiliate $branch = null;
     protected ?BusinessMember $member = null;
     protected bool $isBranchRestricted = false;
+    /** @var int[] */
+    protected array $allowedBranchIds = [];
 
-    public function set(Business $business, BusinessMember $member, ?Affiliate $branch = null, bool $isBranchRestricted = false): self
-    {
+    /**
+     * @param  int[]  $allowedBranchIds
+     */
+    public function set(
+        Business $business,
+        BusinessMember $member,
+        ?Affiliate $branch = null,
+        bool $isBranchRestricted = false,
+        array $allowedBranchIds = []
+    ): self {
         $this->business = $business;
         $this->member = $member;
         $this->branch = $branch;
         $this->isBranchRestricted = $isBranchRestricted;
+        $this->allowedBranchIds = array_values(array_unique(array_map('intval', $allowedBranchIds)));
         return $this;
     }
 
@@ -52,9 +63,40 @@ class TenantContext
         return $this->business !== null;
     }
 
+    public function hasActiveBranch(): bool
+    {
+        return $this->branch !== null;
+    }
+
     public function isBranchRestricted(): bool
     {
         return $this->isBranchRestricted && $this->branch !== null;
+    }
+
+    public function canAccessConsolidated(): bool
+    {
+        return !$this->isBranchRestricted;
+    }
+
+    /**
+     * @return int[]
+     */
+    public function getAllowedBranchIds(): array
+    {
+        return $this->allowedBranchIds;
+    }
+
+    public function canAccessBranch(int $branchId): bool
+    {
+        if (!$this->isBranchRestricted) {
+            return true;
+        }
+
+        if (!empty($this->allowedBranchIds)) {
+            return in_array($branchId, $this->allowedBranchIds, true);
+        }
+
+        return $this->branch !== null && (int) $this->branch->id === $branchId;
     }
 
     public function isOwner(): bool

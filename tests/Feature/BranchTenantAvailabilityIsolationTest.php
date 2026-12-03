@@ -411,7 +411,7 @@ class BranchTenantAvailabilityIsolationTest extends TestCase
             ->assertStatus(422)
             ->assertJsonValidationErrors(['branch_id']);
 
-        // 6. Staff of Cabang Selatan passing branch_id of Cabang Pusat -> 403/422 rejected
+        // 6. Staff of Cabang Selatan passing branch_id of Cabang Pusat -> 403 rejected
         $this->withHeaders($this->authHeaders($this->staffSelatan, $this->businessA, $this->branchSelatan))
             ->postJson('/api/v1/bookings', [
                 'is_scheduled' => true,
@@ -424,6 +424,6 @@ class BranchTenantAvailabilityIsolationTest extends TestCase
                 'duration_unit' => 'day',
                 'duration_value' => 1,
             ])
-            ->assertStatus(422);
+            ->assertStatus(403);
     }
 }

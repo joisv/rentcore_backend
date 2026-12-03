@@ -43,12 +43,7 @@ class ExpenseController extends Controller
         $requestedBranchId = ($rawBranchId !== null && $rawBranchId !== '' && $rawBranchId !== 'all') ? (int)$rawBranchId : null;
         $targetBranchId = null;
 
-        $isCentralBranchStaff = false;
-        if ($user && $user->affiliate_id) {
-            $userAffiliate = Affiliate::find($user->affiliate_id);
-            $isCentralBranchStaff = (bool)($userAffiliate?->is_central ?? false);
-        }
-        $canAccessConsolidated = $isOwner || $isSuperAdmin || $isCentralBranchStaff;
+        $canAccessConsolidated = $tenantContext->canAccessConsolidated() || $isOwner || $isSuperAdmin;
 
         if (!$canAccessConsolidated) {
             $allowedBranches = $user ? $user->getBranchIdsForBusiness($businessId) : [];
@@ -217,25 +212,29 @@ class ExpenseController extends Controller
         $businessId = $tenantContext->getBusinessId();
 
         $branchId = $validated['branch_id']
-            ?? $request->header('X-Branch-Id')
-            ?? $user->affiliate_id;
-
-        if (!$branchId && $businessId) {
-            $defaultBranch = Affiliate::where('business_id', $businessId)
-                ->where('is_active', true)
-                ->orderBy('is_central', 'desc')
-                ->first();
-            $branchId = $defaultBranch?->id;
-        }
+            ?? ($request->header('X-Branch-Id') ?: null)
+            ?? ($tenantContext->isBranchRestricted() ? $tenantContext->getBranchId() : null);
 
         if (!$branchId) {
             throw ValidationException::withMessages([
-                'branch_id' => ['Cabang/outlet tidak dapat ditentukan. Harap tentukan cabang aktif.'],
+                'branch_id' => ['Cabang/outlet wajib dipilih untuk mencatat pengeluaran cabang.'],
             ]);
         }
 
-        $branch = Affiliate::find($branchId);
-        if (!$branch || ($businessId && (int)$branch->business_id !== (int)$businessId)) {
+        if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int)$branchId)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda tidak berwenang mencatat pengeluaran di cabang ini.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
+
+        $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+            ->where('id', (int)$branchId)
+            ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
+            ->where('is_active', true)
+            ->first();
+        if (!$branch) {
             throw ValidationException::withMessages([
                 'branch_id' => ['Cabang tidak valid untuk bisnis ini.'],
             ]);
@@ -243,7 +242,7 @@ class ExpenseController extends Controller
 
         $amount = (float)$validated['amount'];
         $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
-        $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->role === 'admin') : ($user->isSuperAdmin() || $user->isOwner());
+        $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->role === 'admin') : ($user->isSuperAdmin() || $user->isPlatformAdmin());
 
         $status = 'approved';
         $approvedBy = null;
@@ -391,10 +390,19 @@ class ExpenseController extends Controller
     public function approve(Request $request, int $id): JsonResponse
     {
         $user = $request->user();
+        $tenantContext = app(TenantContext::class);
         $expense = BranchExpense::findOrFail($id);
 
-        $member = app(TenantContext::class)->getMember() ?? $user->getBusinessMembership($expense->business_id);
-        $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->role === 'admin') : ($user->isSuperAdmin() || $user->isOwner());
+        if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int)$expense->branch_id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda tidak berwenang menyetujui pengeluaran cabang lain.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
+
+        $member = $tenantContext->getMember() ?? $user->getBusinessMembership($expense->business_id);
+        $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->role === 'admin') : ($user->isSuperAdmin() || $user->isPlatformAdmin());
 
         if (!$isOwnerOrAdmin) {
             return response()->json([
@@ -461,6 +469,14 @@ class ExpenseController extends Controller
             })
             ->firstOrFail();
 
+        if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int)$expense->branch_id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak. Anda tidak berwenang membatalkan pengeluaran cabang lain.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
+
         if ($expense->status === 'void') {
             return response()->json([
                 'success' => false,
@@ -469,7 +485,7 @@ class ExpenseController extends Controller
         }
 
         $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
-        $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->role === 'admin') : ($user->isSuperAdmin() || $user->isOwner());
+        $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->role === 'admin') : ($user->isSuperAdmin() || $user->isPlatformAdmin());
 
         $voidedByUserId = $user->id;
 
@@ -521,7 +537,16 @@ class ExpenseController extends Controller
      */
     public function getReceiptFile(Request $request, int $id): \Symfony\Component\HttpFoundation\Response
     {
+        $tenantContext = app(TenantContext::class);
         $expense = BranchExpense::findOrFail($id);
+
+        if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int)$expense->branch_id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses cabang ditolak.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
         if (empty($expense->receipt_image_path)) {
             return response()->json([
                 'success' => false,

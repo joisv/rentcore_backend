@@ -221,14 +221,24 @@ class ExchangeService
                 ->lockForUpdate()
                 ->findOrFail($oldAssetId);
 
+            if (($booking->business_id && (int)$oldAsset->business_id !== (int)$booking->business_id)
+                || (int)$oldAsset->affiliate_id !== (int)$booking->affiliate_id
+            ) {
+                throw ValidationException::withMessages([
+                    'old_asset_id' => ['Unit lama tidak sesuai dengan bisnis atau cabang sewa aktif ini.'],
+                ]);
+            }
+
             // 5. Lock and validate New Asset
             $newAsset = Asset::withoutGlobalScopes()
                 ->lockForUpdate()
                 ->findOrFail($newAssetId);
 
-            if ((int)$newAsset->affiliate_id !== (int)$booking->affiliate_id) {
+            if (($booking->business_id && (int)$newAsset->business_id !== (int)$booking->business_id)
+                || (int)$newAsset->affiliate_id !== (int)$booking->affiliate_id
+            ) {
                 throw ValidationException::withMessages([
-                    'new_asset_id' => ['Unit pengganti harus berasal dari cabang sewa aktif yang sama.'],
+                    'new_asset_id' => ['Unit pengganti harus berasal dari bisnis dan cabang sewa aktif yang sama.'],
                 ]);
             }
 

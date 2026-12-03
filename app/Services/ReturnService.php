@@ -317,7 +317,7 @@ class ReturnService
                     $inspector,
                     $data['manager_pin'] ?? null,
                     $booking->business_id ? (int) $booking->business_id : null,
-                    (int) ($inspector->affiliate_id ?? $booking->affiliate_id ?? $booking->branch_id),
+                    (int) ($booking->affiliate_id ?? $booking->branch_id ?? $inspector->affiliate_id),
                     $damageFee > 0
                         ? 'Pengenaan biaya kerusakan unit memerlukan otorisasi PIN Manager.'
                         : 'Perubahan nominal denda keterlambatan dari hitungan sistem memerlukan otorisasi PIN Manager.',
@@ -340,7 +340,7 @@ class ReturnService
             $paymentMethod = null;
             $isCash = false;
             $activeShift = null;
-            $branchId = (int)($inspector->affiliate_id ?? $booking->affiliate_id ?? $booking->branch_id);
+            $branchId = (int)($booking->affiliate_id ?? $booking->branch_id ?? $inspector->affiliate_id);
 
             if ($depositRefunded > 0) {
                 $activeShift = ShiftEnforcementService::requireActiveShift(
@@ -473,7 +473,7 @@ class ReturnService
                     try {
                         PaymentTransaction::create([
                             'business_id' => $booking->business_id ?? app(\App\Tenancy\TenantContext::class)->getBusinessId(),
-                            'branch_id' => $inspector->affiliate_id ?? $booking->affiliate_id,
+                            'branch_id' => $booking->affiliate_id ?? $inspector->affiliate_id,
                             'shift_id' => $activeShift?->id,
                             'transaction_code' => $txCode,
                             'receipt_number' => $receiptNumber,
@@ -529,7 +529,7 @@ class ReturnService
 
                     PaymentTransaction::create([
                         'business_id' => $booking->business_id ?? app(\App\Tenancy\TenantContext::class)->getBusinessId(),
-                        'branch_id' => $inspector->affiliate_id ?? $booking->affiliate_id,
+                        'branch_id' => $booking->affiliate_id ?? $inspector->affiliate_id,
                         'shift_id' => $activeShift?->id,
                         'transaction_code' => $txCode,
                         'receipt_number' => $receiptNumber,
