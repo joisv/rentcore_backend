@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\AssetModel;
+use App\Models\Business;
 use App\Models\PricingTier;
 use App\Services\AuditLogService;
 use App\Services\PricingService;
@@ -463,6 +464,69 @@ class ProductController extends Controller
             'success' => true,
             'message' => 'Daftar tarif rental produk berhasil diperbarui.',
             'data' => $product->fresh(['pricingTiers']),
+        ]);
+    }
+
+    /**
+     * Delete a catalog model (Owner-only, blocked while units are active).
+     */
+    public function destroy(Request $request, int $id): JsonResponse
+    {
+        $user = $request->user();
+        $tenantContext = app(\App\Tenancy\TenantContext::class);
+        $businessId = $tenantContext->getBusinessId();
+
+        // TenantScope confines this lookup to the active business, so a foreign model is a 404.
+        $product = AssetModel::findOrFail($id);
+
+        $member = $tenantContext->getMember()
+            ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
+        $business = $businessId ? Business::find($businessId) : null;
+        $isOwner = ($member && $member->isOwner())
+            || ($business && $user && (string) $business->owner_id === (string) $user->id)
+            || ($user && ($user->isSuperAdmin() || $user->isPlatformAdmin()));
+
+        if (!$isOwner) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Hanya Owner yang dapat menghapus model.',
+                'code' => 'OWNER_REQUIRED',
+            ], 403);
+        }
+
+        if ($product->assets()->whereIn('status', ['rented', 'reserved', 'in_transit'])->exists()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Model tidak dapat dihapus karena masih memiliki unit yang sedang disewa atau dalam mutasi.',
+                'code' => 'MODEL_HAS_ACTIVE_UNITS',
+            ], 422);
+        }
+
+        // assets.model_id is FK-restricted, so idle units must be removed or archived first.
+        if ($product->assets()->exists()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Model tidak dapat dihapus karena masih memiliki unit terdaftar.',
+                'code' => 'MODEL_HAS_UNITS',
+            ], 422);
+        }
+
+        $old = $product->toArray();
+        $product->delete();
+
+        AuditLogService::log(
+            $user,
+            'product.deleted',
+            'AssetModel',
+            $id,
+            null,
+            $old,
+            $request->ip()
+        );
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Model produk berhasil dihapus.',
         ]);
     }
 
