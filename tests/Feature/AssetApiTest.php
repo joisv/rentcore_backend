@@ -9,14 +9,17 @@ use App\Models\AssetModel;
 use App\Models\AuditLog;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class AssetApiTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Affiliate $affiliate;
     protected User $staff;
+    protected \App\Models\Business $business;
     protected AssetCategory $category;
     protected AssetModel $model;
 
@@ -40,6 +43,8 @@ class AssetApiTest extends TestCase
             'is_active' => true,
         ]);
 
+        $this->business = $this->provisionTenantFor($this->affiliate, $this->staff);
+
         $this->category = AssetCategory::create([
             'name' => 'Smartphones',
             'slug' => 'smartphones',
@@ -47,6 +52,7 @@ class AssetApiTest extends TestCase
         ]);
 
         $this->model = AssetModel::create([
+            'business_id' => $this->business->id,
             'category_id' => $this->category->id,
             'name' => 'iPhone 15 Pro 128GB',
             'slug' => 'iphone-15-pro-128gb',
@@ -101,6 +107,7 @@ class AssetApiTest extends TestCase
     public function test_staff_can_update_asset_details(): void
     {
         $asset = Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliate->id,
             'model_id' => $this->model->id,
             'asset_code' => 'IP15P-MTR-002',
@@ -153,6 +160,7 @@ class AssetApiTest extends TestCase
         ]);
 
         $unit1 = Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliate->id,
             'model_id' => $this->model->id,
             'asset_code' => 'IP15P-MTR-101',
@@ -163,6 +171,7 @@ class AssetApiTest extends TestCase
         ]);
 
         $unit2 = Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliate->id,
             'model_id' => $this->model->id,
             'asset_code' => 'IP15P-MTR-102',
@@ -201,5 +210,75 @@ class AssetApiTest extends TestCase
             $this->assertArrayHasKey('asset_model', $unit);
             $this->assertArrayHasKey('branch', $unit);
         }
+    }
+
+    public function test_search_matches_asset_code_serial_and_model_name_on_ready_assets_only(): void
+    {
+        $unitByCode = Asset::create([
+            'business_id' => $this->business->id,
+            'affiliate_id' => $this->affiliate->id,
+            'model_id' => $this->model->id,
+            'asset_code' => 'SRCH-UNIT-001',
+            'serial_number' => 'SN-SRCH-111',
+            'status' => 'ready',
+        ]);
+
+        $unitBySerial = Asset::create([
+            'business_id' => $this->business->id,
+            'affiliate_id' => $this->affiliate->id,
+            'model_id' => $this->model->id,
+            'asset_code' => 'SRCH-UNIT-002',
+            'serial_number' => 'SN-SRCH-222',
+            'status' => 'ready',
+        ]);
+
+        $rented = Asset::create([
+            'business_id' => $this->business->id,
+            'affiliate_id' => $this->affiliate->id,
+            'model_id' => $this->model->id,
+            'asset_code' => 'SRCH-RENTED-001',
+            'serial_number' => 'SN-SRCH-333',
+            'status' => 'rented',
+        ]);
+
+        $foreignBusiness = \App\Models\Business::create([
+            'name' => 'Foreign Business',
+            'slug' => 'foreign-business-asset-search',
+            'owner_id' => $this->staff->id,
+            'is_active' => true,
+        ]);
+        $foreignBranch = Affiliate::create([
+            'business_id' => $foreignBusiness->id,
+            'code' => 'FRG',
+            'name' => 'Foreign Branch',
+            'slug' => 'foreign-branch-asset-search',
+            'is_active' => true,
+        ]);
+        Asset::create([
+            'business_id' => $foreignBusiness->id,
+            'affiliate_id' => $foreignBranch->id,
+            'model_id' => $this->model->id,
+            'asset_code' => 'SRCH-FOREIGN-001',
+            'serial_number' => 'SN-SRCH-444',
+            'status' => 'ready',
+        ]);
+
+        $byCode = $this->actingAs($this->staff, 'sanctum')
+            ->getJson('/api/v1/assets?status=ready&search=SRCH-UNIT-001');
+        $byCode->assertOk();
+        $this->assertSame([$unitByCode->id], collect($byCode->json('data.data'))->pluck('id')->all());
+
+        $bySerial = $this->actingAs($this->staff, 'sanctum')
+            ->getJson('/api/v1/assets?status=ready&search=SN-SRCH-222');
+        $bySerial->assertOk();
+        $this->assertSame([$unitBySerial->id], collect($bySerial->json('data.data'))->pluck('id')->all());
+
+        $byModel = $this->actingAs($this->staff, 'sanctum')
+            ->getJson('/api/v1/assets?status=ready&search=iPhone');
+        $byModel->assertOk();
+        $modelIds = collect($byModel->json('data.data'))->pluck('id')->all();
+        $this->assertContains($unitByCode->id, $modelIds);
+        $this->assertContains($unitBySerial->id, $modelIds);
+        $this->assertNotContains($rented->id, $modelIds);
     }
 }

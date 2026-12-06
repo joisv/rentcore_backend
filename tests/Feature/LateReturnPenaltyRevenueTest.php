@@ -64,6 +64,10 @@ class LateReturnPenaltyRevenueTest extends TestCase
             'slug' => 'bisnis-rental-a',
             'owner_id' => $this->ownerA->id,
             'is_active' => true,
+            'return_grace_period_minutes' => 60,
+            'late_fee_grace_mode' => 'deductive',
+            'late_fee_rounding_mode' => 'hourly_ceil',
+            'default_hourly_late_fee' => 15000,
         ]);
 
         $this->businessB = Business::create([
@@ -174,6 +178,7 @@ class LateReturnPenaltyRevenueTest extends TestCase
         ]);
 
         $this->model = AssetModel::create([
+            'business_id' => $this->businessA->id,
             'category_id' => $cat->id,
             'brand' => 'Apple',
             'name' => 'iPhone 15 Pro 256GB',
@@ -181,6 +186,7 @@ class LateReturnPenaltyRevenueTest extends TestCase
             'storage_capacity' => '256GB',
             'color' => 'Black',
             'is_active' => true,
+            'hourly_late_fee' => 20000,
         ]);
 
         PricingTier::create([
@@ -291,6 +297,7 @@ class LateReturnPenaltyRevenueTest extends TestCase
     {
         // Deactivate tier so extension_hourly_rate of 20,000 is ignored, falling back to default 15,000
         PricingTier::where('model_id', $this->model->id)->update(['is_active' => false]);
+        $this->model->update(['hourly_late_fee' => 15000]);
 
         [$booking] = $this->createRentedBooking(
             $this->branchA1,
@@ -615,14 +622,14 @@ class LateReturnPenaltyRevenueTest extends TestCase
 
         $this->assertEquals(1, PaymentTransaction::where('booking_id', $booking->id)->where('type', 'penalty')->count());
 
-        // Second return call is rejected (booking status is already returned)
+        // Second return call is idempotent and returns the existing inspection
         $this->actingAs($this->staffA1)
             ->withHeader('X-Business-Id', (string)$this->businessA->id)
             ->postJson("/api/v1/bookings/{$booking->id}/return", [
                 'condition_grade' => 'A',
                 'checklist_results' => ['icloud_removed' => true],
                 'penalty_payment_method_id' => $this->cashMethod->id,
-            ])->assertStatus(422);
+            ])->assertOk();
 
         // Still only 1 penalty transaction
         $this->assertEquals(1, PaymentTransaction::where('booking_id', $booking->id)->where('type', 'penalty')->count());
@@ -682,6 +689,11 @@ class LateReturnPenaltyRevenueTest extends TestCase
                 'checklist_results' => ['icloud_removed' => true],
                 'penalty_payment_method_id' => $this->cashMethod->id,
             ])->assertOk();
+
+        \App\Models\CashDrawerShift::withoutGlobalScopes()
+            ->where('branch_id', $this->branchB1->id)
+            ->where('status', 'open')
+            ->update(['status' => 'closed', 'closed_at' => Carbon::now()]);
 
         // Staff from Business B requests closing summary
         $respB = $this->actingAs($this->staffB1)

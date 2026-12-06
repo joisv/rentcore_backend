@@ -12,14 +12,17 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class DirectCounterRentalTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Affiliate $affiliate;
     protected User $cashier;
+    protected \App\Models\Business $business;
     protected AssetModel $model;
     protected Asset $asset;
     protected PaymentMethod $paymentMethod;
@@ -46,13 +49,18 @@ class DirectCounterRentalTest extends TestCase
             'is_active' => true,
         ]);
 
+        $this->business = $this->provisionTenantFor($this->affiliate, $this->cashier);
+        $this->openShiftFor($this->business, $this->affiliate, $this->cashier);
+
         $cat = AssetCategory::create([
+            'business_id' => $this->business->id,
             'name' => 'Smartphones',
             'slug' => 'smartphones',
             'is_active' => true,
         ]);
 
         $this->model = AssetModel::create([
+            'business_id' => $this->business->id,
             'category_id' => $cat->id,
             'brand' => 'Apple',
             'name' => 'iPhone 15 Pro 256GB',
@@ -70,6 +78,7 @@ class DirectCounterRentalTest extends TestCase
         ]);
 
         $this->asset = Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliate->id,
             'model_id' => $this->model->id,
             'asset_code' => 'AST-IP15P-001',
@@ -86,6 +95,7 @@ class DirectCounterRentalTest extends TestCase
         ]);
 
         $this->customer = \App\Models\Customer::create([
+            'business_id' => $this->business->id,
             'name' => 'Test Customer',
             'phone' => '081234567890',
         ]);
@@ -139,6 +149,7 @@ class DirectCounterRentalTest extends TestCase
 
         // Create rental first
         $booking = $this->cashier->bookingsCreated()->create([
+            'business_id' => $this->business->id,
             'booking_code' => 'RC-TEST-001',
             'affiliate_id' => $this->affiliate->id,
             'customer_id' => $this->customer->id,
@@ -149,6 +160,14 @@ class DirectCounterRentalTest extends TestCase
             'subtotal_amount' => 350000.00,
             'total_bill' => 350000.00,
             'collateral_secured' => true,
+        ]);
+
+        $booking->items()->create([
+            'asset_id' => $this->asset->id,
+            'asset_model_id' => $this->model->id,
+            'item_type' => 'primary',
+            'status' => 'active',
+            'unit_price' => 350000.00,
         ]);
 
         $this->asset->update(['status' => 'rented']);
@@ -171,6 +190,7 @@ class DirectCounterRentalTest extends TestCase
         $token = $this->cashier->createToken('Test')->plainTextToken;
 
         $booking = $this->cashier->bookingsCreated()->create([
+            'business_id' => $this->business->id,
             'booking_code' => 'RC-TEST-002',
             'affiliate_id' => $this->affiliate->id,
             'customer_id' => $this->customer->id,

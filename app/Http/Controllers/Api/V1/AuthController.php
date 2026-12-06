@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Http\Resources\BusinessMembershipResource;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -43,48 +44,7 @@ class AuthController extends Controller
         $deviceName = $request->device_name ?? 'SewaKasir Mobile Terminal';
         $token = $user->createToken($deviceName)->plainTextToken;
 
-        $memberships = \App\Models\BusinessMember::with('business.branches')
-            ->where('user_id', $user->id)
-            ->where('is_active', true)
-            ->get();
-
-        $latestResignations = \App\Models\StaffResignationRequest::latestByBusinessForUser(
-            $user->id,
-            $memberships->pluck('business_id')->all()
-        );
-
-        $businesses = $memberships->map(function ($m) use ($latestResignations) {
-            $biz = $m->business;
-            $latestResign = $latestResignations[$biz->id] ?? null;
-            return [
-                'id' => $biz->id,
-                'uuid' => $biz->uuid,
-                'name' => $biz->name,
-                'slogan' => $biz->slogan,
-                'slug' => $biz->slug,
-                'phone' => $biz->phone,
-                'address' => $biz->address,
-                'city' => $biz->city,
-                'currency' => $biz->currency,
-                'payment_methods_config' => $biz->payment_methods_config,
-                'qris_raw_payload' => $biz->qris_raw_payload,
-                'qris_image_url' => $biz->getQrisImageUrl(),
-                'is_dynamic_qris_enabled' => (bool) ($biz->is_dynamic_qris_enabled ?? false),
-                'business_categories' => $biz->business_categories ?? [],
-                'branch_structure' => $biz->branch_structure ?? 'single_location',
-                'has_completed_onboarding' => (bool) ($biz->has_completed_onboarding ?? false),
-                'enable_collateral' => $biz->isCollateralEnabled(),
-                'require_collateral' => $biz->isCollateralRequired(),
-                'collateral_types' => $biz->getResolvedCollateralTypes(),
-                'branch_unit_registration_policy' => $biz->getBranchUnitRegistrationPolicy(),
-                'role' => $m->role,
-                'resign_status' => $latestResign?->status,
-                'resign_reason' => $latestResign?->reason,
-                'resign_rejection_reason' => $latestResign?->decision_notes,
-                'resign_requested_at' => $latestResign?->created_at,
-                'branches' => $m->serializeAccessibleBranches(),
-            ];
-        });
+        $businesses = BusinessMembershipResource::forUser($user);
 
         return response()->json([
             'success' => true,
@@ -148,7 +108,7 @@ class AuthController extends Controller
                             'email' => (string) $payload['email'],
                             'name' => (string) ($payload['name'] ?? explode('@', $payload['email'])[0]),
                             'avatar' => $payload['picture'] ?? null,
-                            'email_verified' => (bool) ($payload['email_verified'] ?? true),
+                            'email_verified' => ($payload['email_verified'] ?? false) === true,
                         ];
                     }
                 }
@@ -165,7 +125,7 @@ class AuthController extends Controller
                 'email' => $email,
                 'name' => $request->get('name', 'Developer Test User'),
                 'avatar' => null,
-                'email_verified' => true,
+                'email_verified' => $request->has('email_verified') ? $request->boolean('email_verified') : true,
             ];
         }
 
@@ -194,6 +154,14 @@ class AuthController extends Controller
             $existingUser = User::where('email', $googleUser['email'])->first();
 
             if ($existingUser) {
+                if (($googleUser['email_verified'] ?? false) !== true) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Email akun Google belum terverifikasi dan tidak dapat ditautkan.',
+                        'code' => 'GOOGLE_EMAIL_NOT_VERIFIED',
+                    ], 403);
+                }
+
                 // If user has a password or a different google_id, DO NOT silently link to prevent account hijacking
                 if ($existingUser->password !== null || ($existingUser->google_id !== null && $existingUser->google_id !== $googleUser['sub'])) {
                     return response()->json([
@@ -244,48 +212,7 @@ class AuthController extends Controller
         $deviceName = $request->device_name ?? 'SewaKasir Mobile Terminal (Google)';
         $token = $user->createToken($deviceName)->plainTextToken;
 
-        $memberships = \App\Models\BusinessMember::with('business.branches')
-            ->where('user_id', $user->id)
-            ->where('is_active', true)
-            ->get();
-
-        $latestResignations = \App\Models\StaffResignationRequest::latestByBusinessForUser(
-            $user->id,
-            $memberships->pluck('business_id')->all()
-        );
-
-        $businesses = $memberships->map(function ($m) use ($latestResignations) {
-            $biz = $m->business;
-            $latestResign = $latestResignations[$biz->id] ?? null;
-            return [
-                'id' => $biz->id,
-                'uuid' => $biz->uuid,
-                'name' => $biz->name,
-                'slogan' => $biz->slogan,
-                'slug' => $biz->slug,
-                'phone' => $biz->phone,
-                'address' => $biz->address,
-                'city' => $biz->city,
-                'currency' => $biz->currency,
-                'payment_methods_config' => $biz->payment_methods_config,
-                'qris_raw_payload' => $biz->qris_raw_payload,
-                'qris_image_url' => $biz->getQrisImageUrl(),
-                'is_dynamic_qris_enabled' => (bool) ($biz->is_dynamic_qris_enabled ?? false),
-                'business_categories' => $biz->business_categories ?? [],
-                'branch_structure' => $biz->branch_structure ?? 'single_location',
-                'has_completed_onboarding' => (bool) ($biz->has_completed_onboarding ?? false),
-                'enable_collateral' => $biz->isCollateralEnabled(),
-                'require_collateral' => $biz->isCollateralRequired(),
-                'collateral_types' => $biz->getResolvedCollateralTypes(),
-                'branch_unit_registration_policy' => $biz->getBranchUnitRegistrationPolicy(),
-                'role' => $m->role,
-                'resign_status' => $latestResign?->status,
-                'resign_reason' => $latestResign?->reason,
-                'resign_rejection_reason' => $latestResign?->decision_notes,
-                'resign_requested_at' => $latestResign?->created_at,
-                'branches' => $m->serializeAccessibleBranches(),
-            ];
-        });
+        $businesses = BusinessMembershipResource::forUser($user);
 
         return response()->json([
             'success' => true,
@@ -315,48 +242,7 @@ class AuthController extends Controller
     {
         $user = $request->user()->load('affiliate');
 
-        $memberships = \App\Models\BusinessMember::with('business.branches')
-            ->where('user_id', $user->id)
-            ->where('is_active', true)
-            ->get();
-
-        $latestResignations = \App\Models\StaffResignationRequest::latestByBusinessForUser(
-            $user->id,
-            $memberships->pluck('business_id')->all()
-        );
-
-        $businesses = $memberships->map(function ($m) use ($latestResignations) {
-            $biz = $m->business;
-            $latestResign = $latestResignations[$biz->id] ?? null;
-            return [
-                'id' => $biz->id,
-                'uuid' => $biz->uuid,
-                'name' => $biz->name,
-                'slogan' => $biz->slogan,
-                'slug' => $biz->slug,
-                'phone' => $biz->phone,
-                'address' => $biz->address,
-                'city' => $biz->city,
-                'currency' => $biz->currency,
-                'payment_methods_config' => $biz->payment_methods_config,
-                'qris_raw_payload' => $biz->qris_raw_payload,
-                'qris_image_url' => $biz->getQrisImageUrl(),
-                'is_dynamic_qris_enabled' => (bool) ($biz->is_dynamic_qris_enabled ?? false),
-                'business_categories' => $biz->business_categories ?? [],
-                'branch_structure' => $biz->branch_structure ?? 'single_location',
-                'has_completed_onboarding' => (bool) ($biz->has_completed_onboarding ?? false),
-                'enable_collateral' => $biz->isCollateralEnabled(),
-                'require_collateral' => $biz->isCollateralRequired(),
-                'collateral_types' => $biz->getResolvedCollateralTypes(),
-                'branch_unit_registration_policy' => $biz->getBranchUnitRegistrationPolicy(),
-                'role' => $m->role,
-                'resign_status' => $latestResign?->status,
-                'resign_reason' => $latestResign?->reason,
-                'resign_rejection_reason' => $latestResign?->decision_notes,
-                'resign_requested_at' => $latestResign?->created_at,
-                'branches' => $m->serializeAccessibleBranches(),
-            ];
-        });
+        $businesses = BusinessMembershipResource::forUser($user);
 
         return response()->json([
             'success' => true,

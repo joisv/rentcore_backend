@@ -7,6 +7,7 @@ use App\Services\BookingService;
 use App\Services\NotificationService;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Log;
 
 class ProcessBookingNoShowCommand extends Command
 {
@@ -22,7 +23,7 @@ class ProcessBookingNoShowCommand extends Command
      *
      * @var string
      */
-    protected $description = 'Send grace-period pickup warnings and process expired scheduled bookings (auto no-show or overdue pickup flag)';
+    protected $description = 'Send grace-period pickup warnings before booking pickup deadline (transitions handled by bookings:process-late-pickups)';
 
     public function __construct(
         protected BookingService $bookingService,
@@ -40,10 +41,10 @@ class ProcessBookingNoShowCommand extends Command
         $warningCutoff = (clone $now)->addMinutes(15);
 
         $warningCount = 0;
-        $autoNoShowCount = 0;
-        $overdueFlaggedCount = 0;
 
-        // 1. Grace Period Warning (within 15 minutes before grace_expires_at)
+        // Grace Period Warning only (within 15 minutes before grace_expires_at).
+        // Expired grace transitions (no_show vs late_pickup vs expired) are handled
+        // exclusively by bookings:process-late-pickups so paid bookings respect auto_expire_paid_booking.
         Booking::withoutGlobalScopes()
             ->with(['customer', 'assetModel', 'items.asset.model', 'affiliate'])
             ->whereIn('status', ['booked', 'reserved', 'confirmed'])
@@ -52,41 +53,21 @@ class ProcessBookingNoShowCommand extends Command
             ->where('grace_expires_at', '<=', $warningCutoff)
             ->chunkById(100, function ($bookings) use (&$warningCount) {
                 foreach ($bookings as $booking) {
-                    $notifs = $this->notificationService->notifyBookingGraceWarning($booking);
-                    if (!empty($notifs)) {
-                        $warningCount += count($notifs);
+                    try {
+                        $notifs = $this->notificationService->notifyBookingGraceWarning($booking);
+                        if (!empty($notifs)) {
+                            $warningCount += count($notifs);
+                        }
+                    } catch (\Throwable $e) {
+                        Log::warning('ProcessBookingNoShowCommand warning failed', [
+                            'booking_id' => $booking->id,
+                            'error' => $e->getMessage(),
+                        ]);
                     }
                 }
             });
 
-        // 2. Expired Grace Period (grace_expires_at < now())
-        Booking::withoutGlobalScopes()
-            ->with(['affiliate', 'customer', 'assetModel', 'items.asset.model', 'payments'])
-            ->whereIn('status', ['booked', 'reserved', 'confirmed'])
-            ->whereNotNull('grace_expires_at')
-            ->where('grace_expires_at', '<', $now)
-            ->chunkById(100, function ($expiredBookings) use (&$autoNoShowCount, &$overdueFlaggedCount) {
-                foreach ($expiredBookings as $booking) {
-                    $branch = $booking->affiliate;
-                    $autoNoShow = $branch ? (bool) ($branch->booking_auto_noshow ?? true) : true;
-
-                    if ($autoNoShow) {
-                        $updated = $this->bookingService->markNoShow(
-                            $booking,
-                            null,
-                            'Otomatis ditandai No-Show karena melewati masa tenggang pengambilan unit.',
-                            true
-                        );
-                        $this->notificationService->notifyBookingAutoNoShow($updated);
-                        $autoNoShowCount++;
-                    } elseif (!$booking->is_overdue_pickup) {
-                        $booking->update(['is_overdue_pickup' => true]);
-                        $overdueFlaggedCount++;
-                    }
-                }
-            });
-
-        $this->info("Process no-show complete. Warnings: {$warningCount}, Auto No-Show: {$autoNoShowCount}, Flagged Overdue Pickup: {$overdueFlaggedCount}.");
+        $this->info("Process no-show warnings complete. Warnings: {$warningCount}.");
 
         return Command::SUCCESS;
     }

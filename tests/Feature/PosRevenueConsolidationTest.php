@@ -221,6 +221,11 @@ class PosRevenueConsolidationTest extends TestCase
         $this->assertEquals($this->businessA->id, $tx->business_id);
         $this->assertEquals(50000, $tx->cash_change);
 
+        // Close the open shift so true blind-close reveals post-shift total_revenue to staff
+        \App\Models\CashDrawerShift::where('branch_id', $this->mainBranchA->id)
+            ->where('status', 'open')
+            ->update(['status' => 'closed', 'closed_at' => Carbon::now()]);
+
         // Verify closing summary includes this transaction under business_id tenant scope
         $summaryResp = $this->withHeader('X-Business-Id', (string)$this->businessA->id)
             ->getJson('/api/v1/cashier/closing-summary');

@@ -13,10 +13,12 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class BranchExpenseAndShiftTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Business $business;
@@ -86,6 +88,7 @@ class BranchExpenseAndShiftTest extends TestCase
             'business_id' => $this->business->id,
             'user_id' => $this->manager->id,
             'role' => 'admin',
+            'manager_override_pin' => password_hash('123456', PASSWORD_BCRYPT),
             'is_active' => true,
         ]);
 
@@ -105,6 +108,8 @@ class BranchExpenseAndShiftTest extends TestCase
 
     public function test_staff_can_record_small_expense_auto_approved(): void
     {
+        $this->openShiftFor($this->business, $this->branchMataram, $this->staff);
+
         $response = $this->actingAs($this->staff)
             ->withHeader('X-Business-Id', (string)$this->business->id)
             ->postJson('/api/v1/cashier/expenses', [
@@ -145,6 +150,8 @@ class BranchExpenseAndShiftTest extends TestCase
 
     public function test_staff_can_record_large_expense_with_valid_manager_pin(): void
     {
+        $this->openShiftFor($this->business, $this->branchMataram, $this->staff);
+
         $response = $this->actingAs($this->staff)
             ->withHeader('X-Business-Id', (string)$this->business->id)
             ->postJson('/api/v1/cashier/expenses', [

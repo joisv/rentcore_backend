@@ -22,10 +22,12 @@ use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class RentalAddonAndPolicyTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected User $owner;
@@ -139,6 +141,9 @@ class RentalAddonAndPolicyTest extends TestCase
             'is_central' => true,
             'is_active' => true,
         ]);
+
+        $this->attachMemberToBusiness($this->business, $this->branch, $this->staff);
+        $this->openShiftFor($this->business, $this->branch, $this->staff);
 
         // 6. Categories
         $this->smartphoneCategory = AssetCategory::create([

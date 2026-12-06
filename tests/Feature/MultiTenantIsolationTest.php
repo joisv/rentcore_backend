@@ -16,10 +16,12 @@ use App\Models\PricingTier;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class MultiTenantIsolationTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected User $ownerA;
@@ -129,6 +131,9 @@ class MultiTenantIsolationTest extends TestCase
             'extension_hourly_rate' => 15000.00,
             'is_active' => true,
         ]);
+
+        $this->openShiftFor($this->bizA, $this->branchA, $this->ownerA);
+        $this->openShiftFor($this->bizB, $this->branchB, $this->ownerB);
     }
 
     public function test_google_sign_in_authenticates_or_creates_user(): void
@@ -817,6 +822,7 @@ class MultiTenantIsolationTest extends TestCase
 
         $response = $this->withHeader('Authorization', "Bearer {$tokenA}")
             ->withHeader('X-Business-Id', (string)$this->bizA->id)
+            ->withHeader('X-Branch-Id', (string)$this->branchA->id)
             ->postJson('/api/v1/bookings', [
                 'customer_name' => 'Budi Santoso',
                 'customer_phone' => '081234567899',
@@ -892,7 +898,7 @@ class MultiTenantIsolationTest extends TestCase
             ]);
 
         $response->assertStatus(422)
-            ->assertJsonValidationErrors(['affiliate_id']);
+            ->assertJsonValidationErrors(['branch_id']);
     }
 
     public function test_user_cannot_create_booking_with_unauthorized_asset_belonging_to_other_tenant(): void

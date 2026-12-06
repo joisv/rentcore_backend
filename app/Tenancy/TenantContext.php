@@ -5,6 +5,8 @@ namespace App\Tenancy;
 use App\Models\Affiliate;
 use App\Models\Business;
 use App\Models\BusinessMember;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 
 class TenantContext
 {
@@ -97,6 +99,115 @@ class TenantContext
         }
 
         return $this->branch !== null && (int) $this->branch->id === $branchId;
+    }
+
+    /**
+     * Resolve and authorize the branch scope for list/report endpoints.
+     *
+     * @return array{branch_id: int|null, all_branches: bool, error: JsonResponse|null}
+     */
+    public function resolveBranchScope(
+        Request $request,
+        ?int $businessId,
+        bool $allowConsolidated = true,
+        bool $requireSpecificBranch = false,
+        bool $fallbackCentral = false,
+        ?int $fallbackBranchId = null,
+        bool $fallbackFirstBranch = false,
+        int $invalidBranchStatus = 422
+    ): array {
+        $isAllBranches = $request->boolean('all_branches')
+            || in_array((string) $request->get('branch_id'), ['all', '-1'], true)
+            || in_array((string) $request->get('affiliate_id'), ['all', '-1'], true);
+
+        if ($isAllBranches && !$allowConsolidated) {
+            return $this->branchScopeError(403, 'BRANCH_ACCESS_DENIED', 'Akses cabang ditolak.');
+        }
+
+        $rawBranchId = $isAllBranches
+            ? null
+            : ($request->get('branch_id')
+                ?? $request->get('affiliate_id')
+                ?? $request->header('X-Branch-Id')
+                ?? $this->getBranchId());
+
+        $requestedBranchId = is_numeric($rawBranchId) && (int) $rawBranchId > 0
+            ? (int) $rawBranchId
+            : null;
+
+        if ($requireSpecificBranch && ($isAllBranches || $requestedBranchId === null)) {
+            return $this->branchScopeError(422, 'BRANCH_REQUIRED', 'Cabang aktif wajib dipilih.');
+        }
+
+        $targetBranchId = null;
+
+        if ($this->isBranchRestricted()) {
+            $allowed = $this->allowedBranchIds;
+            if (empty($allowed) && $this->branch) {
+                $allowed = [(int) $this->branch->id];
+            }
+
+            if ($requestedBranchId !== null && !in_array($requestedBranchId, $allowed, true)) {
+                return $this->branchScopeError(403, 'BRANCH_ACCESS_DENIED', 'Akses cabang ditolak.');
+            }
+
+            $targetBranchId = $requestedBranchId ?? ($allowed[0] ?? null);
+        } else {
+            $targetBranchId = $requestedBranchId;
+
+            if ($targetBranchId !== null && $businessId) {
+                $exists = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                    ->where('id', $targetBranchId)
+                    ->where('business_id', $businessId)
+                    ->where('is_active', true)
+                    ->exists();
+
+                if (!$exists) {
+                    return $this->branchScopeError($invalidBranchStatus, 'INVALID_BRANCH', 'Cabang tidak valid untuk bisnis rental ini.');
+                }
+            }
+
+            if ($targetBranchId === null && !$isAllBranches) {
+                $targetBranchId = $fallbackBranchId;
+
+                if ($targetBranchId === null && $fallbackCentral && $businessId) {
+                    $targetBranchId = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                        ->where('business_id', $businessId)
+                        ->where('is_active', true)
+                        ->orderBy('is_central', 'desc')
+                        ->value('id');
+                }
+
+                if ($targetBranchId === null && $fallbackFirstBranch && $businessId) {
+                    $targetBranchId = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                        ->where('business_id', $businessId)
+                        ->where('is_active', true)
+                        ->value('id');
+                }
+            }
+        }
+
+        return [
+            'branch_id' => $targetBranchId !== null ? (int) $targetBranchId : null,
+            'all_branches' => $isAllBranches,
+            'error' => null,
+        ];
+    }
+
+    /**
+     * @return array{branch_id: null, all_branches: bool, error: JsonResponse}
+     */
+    private function branchScopeError(int $status, string $code, string $message): array
+    {
+        return [
+            'branch_id' => null,
+            'all_branches' => false,
+            'error' => response()->json([
+                'success' => false,
+                'message' => $message,
+                'code' => $code,
+            ], $status),
+        ];
     }
 
     public function isOwner(): bool

@@ -2,10 +2,20 @@
 
 namespace App\Services;
 
+use App\Models\Business;
 use Carbon\Carbon;
 
 class TimezoneService
 {
+    /**
+     * Business-local YYMMDD prefix for generated document numbers.
+     */
+    public static function businessDatePrefix(?Business $business = null): string
+    {
+        $timezone = $business?->timezone ?: 'Asia/Jakarta';
+
+        return Carbon::now($timezone)->format('ymd');
+    }
     /**
      * Resolve timezone-aware query boundaries and localized labels.
      *

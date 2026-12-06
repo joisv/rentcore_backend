@@ -27,13 +27,17 @@ class ReturnService
     public function processReturn(Booking $booking, array $data, User $inspector): ReturnInspection
     {
         return DB::transaction(function () use ($booking, $data, $inspector) {
-            // Idempotent retry handling: if booking was already marked returned and idempotency key supplied
+            // Lock the booking so a double-tap cannot create two inspections / refunds.
+            $booking = Booking::withoutGlobalScopes()
+                ->with(['items.asset.model.category', 'items.assetModel', 'addonItems'])
+                ->lockForUpdate()
+                ->findOrFail($booking->id);
+
+            // Idempotent retry: a booking already returned exposes its existing inspection.
             if ($booking->status === 'returned') {
-                if (!empty($data['idempotency_key'])) {
-                    $existingInspection = ReturnInspection::where('booking_id', $booking->id)->first();
-                    if ($existingInspection) {
-                        return $existingInspection->load(['inspector', 'booking']);
-                    }
+                $existingInspection = ReturnInspection::where('booking_id', $booking->id)->first();
+                if ($existingInspection) {
+                    return $existingInspection->load(['inspector', 'booking']);
                 }
                 throw ValidationException::withMessages([
                     'booking' => ["Booking {$booking->booking_code} tidak dalam status sewa aktif (status saat ini: {$booking->status})."],
@@ -333,10 +337,19 @@ class ReturnService
                 }
             }
 
-            $totalPenalty = $lateFee + $damageFee;
-            $depositRefunded = max(0, (float)$booking->deposit_fee - $totalPenalty);
+            $totalPenalty = round($lateFee + $damageFee, 2);
+            $collectedDeposit = (float) $booking->payments()
+                ->where('type', 'deposit')
+                ->where(function ($q) {
+                    $q->whereNull('status')->orWhere('status', '!=', 'void');
+                })
+                ->sum('amount');
+            $refundableDepositPool = min($collectedDeposit, (float) $booking->deposit_fee);
+            $depositOffset = round(min($refundableDepositPool, $totalPenalty), 2);
+            $depositRefunded = max(0.0, round($refundableDepositPool - $depositOffset, 2));
+            $uncoveredPenalty = max(0.0, round($totalPenalty - $depositOffset, 2));
 
-            // Pre-validate Cash Shift & Cash Tender if penalty is being paid immediately or refund is owed
+            // Pre-validate Cash Shift & Cash Tender if uncovered penalty is being paid immediately or refund is owed
             $paymentMethod = null;
             $isCash = false;
             $activeShift = null;
@@ -355,7 +368,7 @@ class ReturnService
                 || !empty($data['payment_method'])
                 || !empty($data['payment_channel']);
 
-            if ($totalPenalty > 0 && $hasPenaltyMethodSpec) {
+            if ($uncoveredPenalty > 0 && $hasPenaltyMethodSpec) {
                 $paymentMethod = PaymentMethod::resolveFromInput(
                     $data['penalty_payment_method_id'] ?? null,
                     $data['payment_method'] ?? null,
@@ -384,11 +397,11 @@ class ReturnService
                     'menerima pembayaran denda pengembalian unit di kasir'
                 );
 
-                if ($isCash && isset($data['cash_received']) && (float)$data['cash_received'] < $totalPenalty) {
+                if ($isCash && isset($data['cash_received']) && (float)$data['cash_received'] < $uncoveredPenalty) {
                     throw ValidationException::withMessages([
                         'cash_received' => [
                             'Jumlah uang tunai yang diterima (Rp ' . number_format((float)$data['cash_received'], 0, ',', '.') . 
-                            ') kurang dari total tagihan denda (Rp ' . number_format($totalPenalty, 0, ',', '.') . ').'
+                            ') kurang dari total tagihan denda (Rp ' . number_format($uncoveredPenalty, 0, ',', '.') . ').'
                         ],
                     ]);
                 }
@@ -396,29 +409,37 @@ class ReturnService
 
             // 3. Create ReturnInspection Record
             $conditionGrade = $data['condition_grade'] ?? 'A';
-            $returnInspection = ReturnInspection::create([
-                'booking_id' => $booking->id,
-                'inspected_by' => $inspector->id,
-                'returned_at' => $returnedAt,
-                'condition_grade' => $conditionGrade,
-                'battery_health_final' => $data['battery_health_final'] ?? null,
-                'checklist_results' => $checklist,
-                'accessories_returned' => $data['accessories_returned'] ?? ['cable' => true, 'adapter' => true],
-                'late_minutes' => $lateMinutes,
-                'late_fee' => $lateFee,
-                'calculated_late_fee' => $calculatedLateFee,
-                'waived_late_fee' => $waivedLateFee,
-                'final_late_fee' => $lateFee,
-                'late_fee_waive_reason' => $waiveReason,
-                'damage_fee' => $damageFee,
-                'total_penalty' => $totalPenalty,
-                'deposit_refunded' => $depositRefunded,
-                'staff_notes' => $data['staff_notes'] ?? null,
-            ]);
+            try {
+                $returnInspection = ReturnInspection::create([
+                    'booking_id' => $booking->id,
+                    'inspected_by' => $inspector->id,
+                    'returned_at' => $returnedAt,
+                    'condition_grade' => $conditionGrade,
+                    'battery_health_final' => $data['battery_health_final'] ?? null,
+                    'checklist_results' => $checklist,
+                    'accessories_returned' => $data['accessories_returned'] ?? ['cable' => true, 'adapter' => true],
+                    'late_minutes' => $lateMinutes,
+                    'late_fee' => $lateFee,
+                    'calculated_late_fee' => $calculatedLateFee,
+                    'waived_late_fee' => $waivedLateFee,
+                    'final_late_fee' => $lateFee,
+                    'late_fee_waive_reason' => $waiveReason,
+                    'damage_fee' => $damageFee,
+                    'total_penalty' => $totalPenalty,
+                    'deposit_refunded' => $depositRefunded,
+                    'staff_notes' => $data['staff_notes'] ?? null,
+                ]);
+            } catch (\Illuminate\Database\UniqueConstraintViolationException $e) {
+                $existingInspection = ReturnInspection::where('booking_id', $booking->id)->first();
+                if (!$existingInspection) {
+                    throw $e;
+                }
+                return $existingInspection->load(['inspector', 'booking']);
+            }
 
             // 4. Update Booking Status
             $newPaymentStatus = $booking->payment_status;
-            if ($totalPenalty > 0 && !$hasPenaltyMethodSpec) {
+            if ($uncoveredPenalty > 0 && !$hasPenaltyMethodSpec) {
                 $newPaymentStatus = 'partial';
             }
 
@@ -450,23 +471,23 @@ class ReturnService
                 ]);
             }
 
-            // 6. Record Penalty Payment if applicable
-            if ($totalPenalty > 0 && $paymentMethod !== null) {
+            // 6. Record Penalty Payment for uncovered remainder only (never double-charge deposit offset)
+            if ($uncoveredPenalty > 0 && $paymentMethod !== null) {
                 $existingPenaltyTx = PaymentTransaction::where('booking_id', $booking->id)
                     ->where('type', 'penalty')
+                    ->where(function ($q) {
+                        $q->whereNull('status')->orWhere('status', '!=', 'void');
+                    })
                     ->first();
 
                 if (!$existingPenaltyTx) {
-                    $amountToPay = $totalPenalty;
+                    $amountToPay = $uncoveredPenalty;
                     $cashReceived = $isCash ? (float)($data['cash_received'] ?? $amountToPay) : $amountToPay;
                     $cashChange = $isCash ? max(0, $cashReceived - $amountToPay) : 0.00;
 
-                    $datePrefix = Carbon::now()->format('ymd');
-                    $countToday = PaymentTransaction::withoutGlobalScopes()
-                        ->whereDate('created_at', Carbon::today())
-                        ->count() + 1;
+                    $datePrefix = TimezoneService::businessDatePrefix($business);
                     $randomSuffix = strtoupper(substr(uniqid(), -4));
-                    $txCode = sprintf('TX-PEN-%s-%04d-%s', $datePrefix, $countToday, $randomSuffix);
+                    $txCode = sprintf('TX-PEN-%s-%s-%s', $datePrefix, strtoupper(substr((string) \Illuminate\Support\Str::ulid(), -8)), $randomSuffix);
                     $receiptNumber = sprintf('REC-PEN-%s-%s-%s', $booking->affiliate->code ?? 'CTR', $datePrefix, $randomSuffix);
 
                     $idempotencyKey = $data['idempotency_key'] ?? null;
@@ -496,12 +517,7 @@ class ReturnService
                         }
                     }
 
-                    $isRentalSettled = ((float)$booking->payments()
-                        ->whereIn('type', ['dp', 'settlement', 'extension', 'exchange'])
-                        ->where(function ($q) {
-                            $q->whereNull('status')->orWhere('status', '!=', 'void');
-                        })
-                        ->sum('amount') >= (float)$booking->total_bill);
+                    $isRentalSettled = $booking->netPaidAmount() >= (float) $booking->total_bill;
 
                     $booking->update([
                         'payment_status' => $isRentalSettled ? 'paid' : 'partial',
@@ -512,19 +528,19 @@ class ReturnService
             // 6b. Record Deposit Refund distinctly (`type = 'deposit_refund'`) so it is tracked in cash drawer outflow without distorting net daily revenue
             if ($depositRefunded > 0) {
                 $existingRefundTx = PaymentTransaction::where('booking_id', $booking->id)
-                    ->whereIn('type', ['deposit_refund', 'refund'])
+                    ->where('type', 'deposit_refund')
+                    ->where(function ($q) {
+                        $q->whereNull('status')->orWhere('status', '!=', 'void');
+                    })
                     ->first();
 
                 if (!$existingRefundTx) {
                     $cashMethod = PaymentMethod::where('code', 'CASH')->orWhere('code', 'cash')->first()
                         ?? PaymentMethod::first();
 
-                    $datePrefix = Carbon::now()->format('ymd');
-                    $countToday = PaymentTransaction::withoutGlobalScopes()
-                        ->whereDate('created_at', Carbon::today())
-                        ->count() + 1;
+                    $datePrefix = TimezoneService::businessDatePrefix($business);
                     $randomSuffix = strtoupper(substr(uniqid(), -4));
-                    $txCode = sprintf('TX-DEPREF-%s-%04d-%s', $datePrefix, $countToday, $randomSuffix);
+                    $txCode = sprintf('TX-DEPREF-%s-%s-%s', $datePrefix, strtoupper(substr((string) \Illuminate\Support\Str::ulid(), -8)), $randomSuffix);
                     $receiptNumber = sprintf('REC-DEPREF-%s-%s-%s', $booking->affiliate->code ?? 'CTR', $datePrefix, $randomSuffix);
 
                     PaymentTransaction::create([

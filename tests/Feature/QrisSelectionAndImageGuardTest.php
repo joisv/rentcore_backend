@@ -40,6 +40,7 @@ class QrisSelectionAndImageGuardTest extends TestCase
         parent::setUp();
         Cache::flush();
         Storage::fake('public');
+        Storage::fake('local');
 
         // Notice: seed SHOPEEPAY first so its numeric ID precedes QRIS (reproducing real migrated DB order)
         $this->shopeePay = PaymentMethod::where('code', 'SHOPEEPAY')->first()

@@ -19,10 +19,21 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->report(function (\Throwable $e): void {
             try {
-                app(\App\Services\TelegramAlertService::class)->reportException(
-                    $e,
-                    app()->bound('request') ? request() : null,
-                );
+                $alertService = app(\App\Services\TelegramAlertService::class);
+                if (! $alertService->shouldReport($e)) {
+                    return;
+                }
+
+                $request = app()->bound('request') ? request() : null;
+
+                // Defer Telegram HTTP call until after the response is flushed to the client
+                app()->terminating(function () use ($alertService, $e, $request): void {
+                    try {
+                        $alertService->reportException($e, $request);
+                    } catch (\Throwable) {
+                        // Never let alerting errors interrupt termination
+                    }
+                });
             } catch (\Throwable) {
                 // Never let alerting errors interrupt API responses
             }

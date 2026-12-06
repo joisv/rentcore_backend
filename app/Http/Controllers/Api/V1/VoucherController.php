@@ -104,11 +104,28 @@ class VoucherController extends Controller
      */
     public function show(Request $request, int $id): JsonResponse
     {
-        $voucher = Voucher::with(['affiliate', 'creator', 'usages.customer'])->findOrFail($id);
+        $this->authorizeOwner($request);
+
+        $voucher = Voucher::with(['affiliate', 'creator'])->findOrFail($id);
+        $perPage = max(1, min(100, (int) $request->query('per_page', 20)));
+        $usagesPaginator = $voucher->usages()
+            ->with('customer:id,name,phone')
+            ->latest('used_at')
+            ->latest('id')
+            ->paginate($perPage);
+
+        $voucherData = $voucher->toArray();
+        $voucherData['usages'] = $usagesPaginator->items();
+        $voucherData['usages_pagination'] = [
+            'current_page' => $usagesPaginator->currentPage(),
+            'last_page' => $usagesPaginator->lastPage(),
+            'per_page' => $usagesPaginator->perPage(),
+            'total' => $usagesPaginator->total(),
+        ];
 
         return response()->json([
             'success' => true,
-            'data' => $voucher,
+            'data' => $voucherData,
         ]);
     }
 

@@ -19,10 +19,12 @@ use App\Models\ReturnInspection;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class BranchRevenueIsolationAndDashboardTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Business $businessA;
@@ -156,6 +158,9 @@ class BranchRevenueIsolationAndDashboardTest extends TestCase
             'business_member_id' => $memberA2->id,
             'affiliate_id' => $this->branchA2->id,
         ]);
+
+        $this->openShiftFor($this->businessA, $this->branchA1, $this->staffA1);
+        $this->openShiftFor($this->businessA, $this->branchA2, $this->staffA2);
 
         // 4. Products & Methods
         $this->category = AssetCategory::create([
@@ -388,6 +393,11 @@ class BranchRevenueIsolationAndDashboardTest extends TestCase
             'transacted_at' => Carbon::now(),
         ]);
 
+        // Close shift so true blind-close reveals post-shift branch revenue totals for staff
+        \App\Models\CashDrawerShift::where('branch_id', $this->branchA1->id)
+            ->where('status', 'open')
+            ->update(['status' => 'closed', 'closed_at' => Carbon::now()]);
+
         // Staff A1 calls closing summary without query param -> automatically scoped to A1 (150,000)
         $resp = $this->actingAs($this->staffA1)
             ->withHeader('X-Business-Id', (string)$this->businessA->id)
@@ -619,6 +629,10 @@ class BranchRevenueIsolationAndDashboardTest extends TestCase
             'transacted_at' => Carbon::today()->midDay(),
         ]);
 
+        \App\Models\CashDrawerShift::where('branch_id', $this->branchA1->id)
+            ->where('status', 'open')
+            ->update(['status' => 'closed', 'closed_at' => Carbon::now()]);
+
         // Total = 100,000 + 100,000 + 30,000 + 50,000 = 280,000
         $resp = $this->actingAs($this->staffA1)
             ->withHeader('X-Business-Id', (string)$this->businessA->id)
@@ -666,6 +680,10 @@ class BranchRevenueIsolationAndDashboardTest extends TestCase
 
         $kpiRevenue = $kpiResp->json('data.kpi.today_revenue');
         $kpiTxCount = $kpiResp->json('data.kpi.today_transactions_count');
+
+        \App\Models\CashDrawerShift::where('branch_id', $this->branchA1->id)
+            ->where('status', 'open')
+            ->update(['status' => 'closed', 'closed_at' => Carbon::now()]);
 
         // Branch A1 closing summary total_revenue
         $closingResp = $this->actingAs($this->staffA1)

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Http\Resources\BusinessMembershipResource;
 use App\Models\Affiliate;
 use App\Models\Business;
 use App\Models\BusinessMember;
@@ -24,77 +25,33 @@ use Illuminate\Validation\ValidationException;
 class BusinessController extends Controller
 {
     /**
+     * Reject requests where the URL business ID differs from the active TenantContext business ID.
+     *
+     * @return array{0: int|null, 1: JsonResponse|null}
+     */
+    protected function resolveVerifiedBusinessId(TenantContext $context, ?int $routeId): array
+    {
+        $contextBusinessId = $context->getBusinessId();
+
+        if ($routeId !== null && $contextBusinessId !== null && (int) $routeId !== (int) $contextBusinessId) {
+            return [null, response()->json([
+                'success' => false,
+                'message' => 'Konteks bisnis tidak sesuai dengan bisnis yang diminta.',
+                'code' => 'BUSINESS_CONTEXT_MISMATCH',
+            ], 403)];
+        }
+
+        return [$routeId !== null ? (int) $routeId : $contextBusinessId, null];
+    }
+
+    /**
      * List all rental businesses the authenticated user belongs to.
      */
     public function index(Request $request): JsonResponse
     {
-        $user = $request->user();
-
-        $memberships = BusinessMember::with(['business.branches'])
-            ->where('user_id', $user->id)
-            ->where('is_active', true)
-            ->get();
-
-        $latestResignations = StaffResignationRequest::latestByBusinessForUser(
-            $user->id,
-            $memberships->pluck('business_id')->all()
-        );
-
-        $businesses = $memberships->map(function ($membership) use ($latestResignations) {
-            $biz = $membership->business;
-            $latestResign = $latestResignations[$biz->id] ?? null;
-            return [
-                'id' => $biz->id,
-                'uuid' => $biz->uuid,
-                'name' => $biz->name,
-                'slogan' => $biz->slogan,
-                'slug' => $biz->slug,
-                'phone' => $biz->phone,
-                'address' => $biz->address,
-                'city' => $biz->city,
-                'currency' => $biz->currency,
-                'payment_methods_config' => $biz->payment_methods_config,
-                'qris_raw_payload' => $biz->qris_raw_payload,
-                'qris_image_url' => $biz->getQrisImageUrl(),
-                'is_dynamic_qris_enabled' => (bool) ($biz->is_dynamic_qris_enabled ?? false),
-                'business_categories' => $biz->business_categories ?? [],
-                'branch_structure' => $biz->branch_structure ?? 'single_location',
-                'has_completed_onboarding' => (bool) ($biz->has_completed_onboarding ?? false),
-                'booking_grace_period_minutes' => (int) ($biz->booking_grace_period_minutes ?? 60),
-                'auto_expire_unpaid_booking' => $biz->auto_expire_unpaid_booking !== null ? (bool) $biz->auto_expire_unpaid_booking : true,
-                'auto_expire_paid_booking' => $biz->auto_expire_paid_booking !== null ? (bool) $biz->auto_expire_paid_booking : false,
-                'late_pickup_end_time_mode' => $biz->late_pickup_end_time_mode ?: 'keep_original_end',
-                'return_grace_period_minutes' => $biz->return_grace_period_minutes !== null ? (int) $biz->return_grace_period_minutes : 15,
-                'late_fee_grace_minutes' => $biz->return_grace_period_minutes !== null ? (int) $biz->return_grace_period_minutes : 15,
-                'late_fee_grace_mode' => $biz->late_fee_grace_mode ?: 'forfeit',
-                'late_fee_rounding_mode' => $biz->late_fee_rounding_mode ?: 'hourly_ceil',
-                'late_fee_rounding' => $biz->late_fee_rounding_mode ?: 'hourly_ceil',
-                'cap_late_fee_at_daily_rate' => $biz->cap_late_fee_at_daily_rate !== null ? (bool) $biz->cap_late_fee_at_daily_rate : true,
-                'late_fee_cap_daily' => $biz->cap_late_fee_at_daily_rate !== null ? (bool) $biz->cap_late_fee_at_daily_rate : true,
-                'default_hourly_late_fee' => $biz->default_hourly_late_fee !== null ? (float) $biz->default_hourly_late_fee : 0.0,
-                'late_fee_default_rate' => $biz->default_hourly_late_fee !== null ? (float) $biz->default_hourly_late_fee : 0.0,
-                'late_fee_default_type' => $biz->late_fee_default_type ?: 'fixed',
-                'late_fee_addon_policy' => $biz->late_fee_addon_policy ?: 'follow_main_unit',
-                'allow_cashier_late_fee_waiver' => $biz->allow_cashier_late_fee_waiver !== null ? (bool) $biz->allow_cashier_late_fee_waiver : true,
-                'enable_collateral' => $biz->isCollateralEnabled(),
-                'require_collateral' => $biz->isCollateralRequired(),
-                'collateral_types' => $biz->getResolvedCollateralTypes(),
-                'branch_unit_registration_policy' => $biz->getBranchUnitRegistrationPolicy(),
-                'role' => $membership->role,
-                'joined_at' => $membership->joined_at,
-                'resign_status' => $latestResign?->status,
-                'resign_reason' => $latestResign?->reason,
-                'resign_rejection_reason' => $latestResign?->decision_notes,
-                'resign_requested_at' => $latestResign?->created_at,
-                // Only branches this member is authorized for (central first). Prevents the
-                // client from defaulting to a branch the tenant middleware will reject.
-                'branches' => $membership->serializeAccessibleBranches(),
-            ];
-        });
-
         return response()->json([
             'success' => true,
-            'data' => $businesses,
+            'data' => BusinessMembershipResource::forUser($request->user(), true),
         ]);
     }
 
@@ -182,7 +139,7 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Bisnis rental berhasil diperbarui.',
-                'data' => $existingBusiness->load('branches'),
+                'data' => $existingBusiness->load(['branches' => fn ($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class)->where('business_id', $existingBusiness->id)]),
             ], 200);
         }
 
@@ -259,7 +216,7 @@ class BusinessController extends Controller
                 $business->id
             );
 
-            return $business->load('branches');
+            return $business->load(['branches' => fn ($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class)->where('business_id', $business->id)]);
         });
 
         return response()->json([
@@ -288,7 +245,10 @@ class BusinessController extends Controller
             ], 403);
         }
 
-        $business = Business::with(['branches', 'members.user'])->findOrFail($id);
+        $business = Business::with([
+            'branches' => fn ($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class)->where('business_id', $id),
+            'members.user',
+        ])->findOrFail($id);
 
         return response()->json([
             'success' => true,
@@ -302,7 +262,10 @@ class BusinessController extends Controller
     public function branches(Request $request, ?int $id = null): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $isMember = BusinessMember::where('business_id', $businessId)
@@ -335,7 +298,10 @@ class BusinessController extends Controller
     {
         $user = $request->user();
         $context = app(TenantContext::class);
-        $businessId = $id ?: $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
 
         $member = BusinessMember::where('business_id', $businessId)
             ->where('user_id', $user->id)
@@ -346,6 +312,35 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner atau Admin yang berhak mengubah informasi bisnis.',
+            ], 403);
+        }
+
+        if ($context->isBranchRestricted() && $request->hasAny([
+            'booking_grace_period_minutes',
+            'auto_expire_unpaid_booking',
+            'auto_expire_paid_booking',
+            'late_pickup_end_time_mode',
+            'return_grace_period_minutes',
+            'late_fee_grace_minutes',
+            'late_fee_grace_mode',
+            'late_fee_rounding_mode',
+            'late_fee_rounding',
+            'cap_late_fee_at_daily_rate',
+            'late_fee_cap_daily',
+            'default_hourly_late_fee',
+            'late_fee_default_rate',
+            'late_fee_default_type',
+            'late_fee_addon_policy',
+            'allow_cashier_late_fee_waiver',
+            'branch_unit_registration_policy',
+            'enable_collateral',
+            'require_collateral',
+            'collateral_types',
+        ])) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang mengubah kebijakan bisnis lintas cabang.',
+                'code' => 'BRANCH_ACCESS_DENIED',
             ], 403);
         }
 
@@ -528,7 +523,10 @@ class BusinessController extends Controller
     public function getCollateralSettings(Request $request, ?int $id = null): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int) $id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $isMember = BusinessMember::where('business_id', $businessId)
@@ -557,7 +555,10 @@ class BusinessController extends Controller
     public function updateCollateralSettings(Request $request, ?int $id = null): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int) $id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $member = BusinessMember::where('business_id', $businessId)
@@ -569,6 +570,14 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner atau Admin yang berhak mengubah tipe & aturan jaminan.',
+            ], 403);
+        }
+
+        if ($context->isBranchRestricted()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang mengubah aturan jaminan bisnis.',
+                'code' => 'BRANCH_ACCESS_DENIED',
             ], 403);
         }
 
@@ -596,7 +605,9 @@ class BusinessController extends Controller
             $business->id,
             $updates,
             null,
-            $request->ip()
+            $request->ip(),
+            null,
+            $business->id
         );
 
         return response()->json([
@@ -612,7 +623,10 @@ class BusinessController extends Controller
     public function getRentalRules(Request $request, ?int $id = null): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $isMember = BusinessMember::where('business_id', $businessId)
@@ -641,7 +655,10 @@ class BusinessController extends Controller
     public function updateRentalRules(Request $request, ?int $id = null): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $member = BusinessMember::where('business_id', $businessId)
@@ -653,6 +670,14 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner atau Admin yang berhak mengubah kebijakan rental bisnis.',
+            ], 403);
+        }
+
+        if ($context->isBranchRestricted()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang mengubah kebijakan rental bisnis.',
+                'code' => 'BRANCH_ACCESS_DENIED',
             ], 403);
         }
 
@@ -710,7 +735,9 @@ class BusinessController extends Controller
             $business->id,
             $updates,
             null,
-            $request->ip()
+            $request->ip(),
+            null,
+            $business->id
         );
 
         return response()->json([
@@ -726,7 +753,10 @@ class BusinessController extends Controller
     public function members(Request $request, ?int $id = null): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $isMember = BusinessMember::where('business_id', $businessId)
@@ -758,7 +788,10 @@ class BusinessController extends Controller
     public function addMember(Request $request, ?int $id = null): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -770,6 +803,14 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner atau Admin yang berwenang menambahkan staf.',
+            ], 403);
+        }
+
+        if ($context->isBranchRestricted()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang menambahkan anggota staf baru.',
+                'code' => 'BRANCH_ACCESS_DENIED',
             ], 403);
         }
 
@@ -881,7 +922,11 @@ class BusinessController extends Controller
                     'email' => $user->email,
                     'role' => $member->role,
                     'reactivated' => (bool)$existing,
-                ]
+                ],
+                null,
+                $request->ip(),
+                null,
+                $businessId
             );
 
             return response()->json([
@@ -898,7 +943,10 @@ class BusinessController extends Controller
     public function addBranch(Request $request, ?int $id = null): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -910,6 +958,14 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner atau Admin yang berwenang membuat cabang baru.',
+            ], 403);
+        }
+
+        if ($context->isBranchRestricted()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang membuat cabang baru.',
+                'code' => 'BRANCH_ACCESS_DENIED',
             ], 403);
         }
 
@@ -958,7 +1014,10 @@ class BusinessController extends Controller
     public function updateBranch(Request $request, int $id, int $branchId): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ?: $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -1027,7 +1086,10 @@ class BusinessController extends Controller
     public function reassignBranch(Request $request, int $id, int $memberId): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -1042,6 +1104,14 @@ class BusinessController extends Controller
             ], 403);
         }
 
+        if ($context->isBranchRestricted()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang memindahkan penugasan cabang anggota.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
+
         $validated = $request->validate([
             'from_branch_id' => 'nullable|integer|exists:affiliates,id',
             'to_branch_id' => 'required|integer|exists:affiliates,id',
@@ -1051,6 +1121,17 @@ class BusinessController extends Controller
         $targetMember = BusinessMember::where('business_id', $businessId)
             ->where('id', $memberId)
             ->firstOrFail();
+
+        $isOwnerActor = ($currentMember && $currentMember->isOwner())
+            || $user->isPlatformAdmin()
+            || $user->isSuperAdmin();
+        if (!$isOwnerActor && (string) $targetMember->user_id === (string) $user->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin tidak dapat mengubah penugasan cabangnya sendiri.',
+                'code' => 'SELF_BRANCH_MUTATION_FORBIDDEN',
+            ], 403);
+        }
 
         $toBranch = Affiliate::where('business_id', $businessId)
             ->where('id', $validated['to_branch_id'])
@@ -1086,7 +1167,7 @@ class BusinessController extends Controller
             }
         }
 
-        return DB::transaction(function () use ($targetMember, $fromBranchId, $toBranch, $user, $validated) {
+        return DB::transaction(function () use ($targetMember, $fromBranchId, $toBranch, $user, $validated, $businessId) {
             if ($fromBranchId) {
                 BranchMember::where('business_member_id', $targetMember->id)
                     ->where('affiliate_id', $fromBranchId)
@@ -1114,7 +1195,8 @@ class BusinessController extends Controller
                 ],
                 null,
                 request()?->ip(),
-                $toBranch->id
+                $toBranch->id,
+                $businessId
             );
 
             return response()->json([
@@ -1131,7 +1213,10 @@ class BusinessController extends Controller
     public function removeBranchMember(Request $request, int $id, int $memberId, int $branchId): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -1146,9 +1231,42 @@ class BusinessController extends Controller
             ], 403);
         }
 
+        if ($context->isBranchRestricted()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang mencabut penugasan cabang anggota.',
+                'code' => 'BRANCH_ACCESS_DENIED',
+            ], 403);
+        }
+
         $targetMember = BusinessMember::where('business_id', $businessId)
             ->where('id', $memberId)
             ->firstOrFail();
+
+        $isOwnerActor = ($currentMember && $currentMember->isOwner())
+            || $user->isPlatformAdmin()
+            || $user->isSuperAdmin();
+        if (!$isOwnerActor && (string) $targetMember->user_id === (string) $user->id) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin tidak dapat mencabut penugasan cabangnya sendiri.',
+                'code' => 'SELF_BRANCH_MUTATION_FORBIDDEN',
+            ], 403);
+        }
+
+        // Removing an admin's last branch row would turn them into an unrestricted business-wide admin
+        if ($targetMember->role === 'admin') {
+            $remainingBranches = BranchMember::where('business_member_id', $targetMember->id)
+                ->where('affiliate_id', '!=', $branchId)
+                ->count();
+            if ($remainingBranches === 0) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Admin cabang tidak dapat dibiarkan tanpa penugasan cabang.',
+                    'code' => 'ADMIN_BRANCH_REQUIRED',
+                ], 422);
+            }
+        }
 
         $hasActiveShift = CashDrawerShift::where('branch_id', $branchId)
             ->where('opened_by', $targetMember->user_id)
@@ -1178,7 +1296,8 @@ class BusinessController extends Controller
             ],
             null,
             request()?->ip(),
-            $branchId
+            $branchId,
+            $businessId
         );
 
         return response()->json([
@@ -1194,7 +1313,10 @@ class BusinessController extends Controller
     public function updateMemberRole(Request $request, int $id, int $memberId): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -1206,6 +1328,14 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner atau Admin yang berwenang mengubah peran staf.',
+            ], 403);
+        }
+
+        if ($context->isBranchRestricted()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang mengubah peran anggota.',
+                'code' => 'BRANCH_ACCESS_DENIED',
             ], 403);
         }
 
@@ -1234,7 +1364,11 @@ class BusinessController extends Controller
             [
                 'target_user' => $targetMember->user?->name ?? $targetMember->user_id,
                 'new_role' => $validated['role'],
-            ]
+            ],
+            null,
+            $request->ip(),
+            null,
+            $businessId
         );
 
         return response()->json([
@@ -1250,7 +1384,10 @@ class BusinessController extends Controller
     public function removeMember(Request $request, int $id, int $memberId): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -1262,6 +1399,14 @@ class BusinessController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner atau Admin yang berwenang menonaktifkan staf dari bisnis.',
+            ], 403);
+        }
+
+        if ($context->isBranchRestricted()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin cabang tidak berwenang menonaktifkan anggota bisnis.',
+                'code' => 'BRANCH_ACCESS_DENIED',
             ], 403);
         }
 
@@ -1291,9 +1436,24 @@ class BusinessController extends Controller
             ]);
         }
 
-        return DB::transaction(function () use ($targetMember, $user) {
+        return DB::transaction(function () use ($targetMember, $user, $businessId, $request) {
             BranchMember::where('business_member_id', $targetMember->id)->delete();
-            $targetMember->update(['is_active' => false]);
+            $targetMember->update([
+                'is_active' => false,
+                'left_at' => Carbon::now(),
+                'manager_override_pin' => null,
+            ]);
+
+            $targetUser = $targetMember->user;
+            if ($targetUser && $targetUser->affiliate_id) {
+                $belongsToBusiness = Affiliate::withoutGlobalScopes()
+                    ->where('id', $targetUser->affiliate_id)
+                    ->where('business_id', $businessId)
+                    ->exists();
+                if ($belongsToBusiness) {
+                    $targetUser->update(['affiliate_id' => null]);
+                }
+            }
 
             AuditLogService::log(
                 $user,
@@ -1301,8 +1461,12 @@ class BusinessController extends Controller
                 'BusinessMember',
                 (string)$targetMember->id,
                 [
-                    'target_user' => $targetMember->user?->name ?? $targetMember->user_id,
-                ]
+                    'target_user' => $targetUser?->name ?? $targetMember->user_id,
+                ],
+                null,
+                $request->ip(),
+                null,
+                $businessId
             );
 
             return response()->json([
@@ -1313,12 +1477,85 @@ class BusinessController extends Controller
     }
 
     /**
+     * Enforce PIN-management authority: Owner may manage anyone; Admins may
+     * manage only their own or staff PINs inside their assigned branches.
+     */
+    protected function authorizeManagerPinTarget(
+        Request $request,
+        Business $business,
+        ?BusinessMember $currentMember,
+        BusinessMember $targetMember
+    ): ?JsonResponse {
+        $user = $request->user();
+        $isPlatform = $user && ($user->isPlatformAdmin() || $user->isSuperAdmin());
+        $isOwnerActor = $isPlatform
+            || ($currentMember && $currentMember->isOwner())
+            || ($user && (string) $business->owner_id === (string) $user->id);
+
+        $targetIsOwner = $targetMember->isOwner()
+            || (string) $business->owner_id === (string) $targetMember->user_id;
+
+        if ($targetIsOwner && !$isOwnerActor) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Hanya Owner bisnis yang berwenang mengatur atau mencabut PIN Owner.',
+                'code' => 'OWNER_PIN_PROTECTED',
+            ], 403);
+        }
+
+        if ($isOwnerActor) {
+            return null;
+        }
+
+        $isSelf = $user && (string) $targetMember->user_id === (string) $user->id;
+        if (!$isSelf && $targetMember->role !== 'staff') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Admin hanya dapat mengatur PIN untuk dirinya sendiri atau staf.',
+                'code' => 'PIN_TARGET_FORBIDDEN',
+            ], 403);
+        }
+
+        if (!$isSelf) {
+            $actorBranchIds = $currentMember
+                ? $currentMember->branchMembers()->pluck('affiliate_id')->map(fn ($id) => (int) $id)->all()
+                : [];
+            if (empty($actorBranchIds) && $user?->affiliate_id) {
+                $actorBranchIds[] = (int) $user->affiliate_id;
+            }
+
+            if (!empty($actorBranchIds)) {
+                $targetBranchIds = $targetMember->branchMembers
+                    ->pluck('affiliate_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->all();
+                if (empty($targetBranchIds) && $targetMember->user?->affiliate_id) {
+                    $targetBranchIds[] = (int) $targetMember->user->affiliate_id;
+                }
+
+                if (empty(array_intersect($targetBranchIds, $actorBranchIds))) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Akses cabang ditolak. Anggota staf berada di cabang lain.',
+                        'code' => 'BRANCH_ACCESS_DENIED',
+                    ], 403);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Set or update a manager override PIN for a member.
      */
     public function setManagerPin(Request $request, int $id, int $memberId): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -1339,6 +1576,7 @@ class BusinessController extends Controller
 
         $validated = $request->validate([
             'pin' => 'required|string|regex:/^\d{6}$/',
+            'current_pin' => 'nullable|string|regex:/^\d{6}$/',
             'branch_id' => 'nullable|integer',
         ]);
 
@@ -1346,6 +1584,25 @@ class BusinessController extends Controller
             ->where('business_id', $businessId)
             ->where('id', $memberId)
             ->firstOrFail();
+
+        $business = Business::findOrFail($businessId);
+        if ($denied = $this->authorizeManagerPinTarget($request, $business, $currentMember, $targetMember)) {
+            return $denied;
+        }
+
+        $targetUser = $targetMember->user;
+        if (!empty($targetMember->manager_override_pin)) {
+            if (!$request->filled('current_pin')) {
+                throw ValidationException::withMessages([
+                    'current_pin' => ['PIN Manager saat ini wajib diisi untuk mengubah PIN.'],
+                ]);
+            }
+            if (!Hash::check((string) $request->input('current_pin'), (string) $targetMember->manager_override_pin)) {
+                throw ValidationException::withMessages([
+                    'current_pin' => ['PIN Manager saat ini tidak sesuai.'],
+                ]);
+            }
+        }
 
         $targetBranchId = !empty($validated['branch_id'])
             ? (int) $validated['branch_id']
@@ -1401,28 +1658,22 @@ class BusinessController extends Controller
                     ]);
                 }
             }
-        } elseif ($context->isBranchRestricted()) {
-            $memberBranchIds = $targetMember->branchMembers->pluck('affiliate_id')->map(fn ($b) => (int) $b)->all();
-            if (empty(array_intersect($memberBranchIds, $context->getAllowedBranchIds()))) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Akses cabang ditolak. Anggota staf berada di cabang lain.',
-                    'code' => 'BRANCH_ACCESS_DENIED',
-                ], 403);
-            }
         }
 
         $pinString = (string) $validated['pin'];
-        $targetUser = $targetMember->user;
-        $targetUser->manager_override_pin = Hash::make($pinString);
-        $targetUser->save();
+        $targetMember->manager_override_pin = Hash::make($pinString);
+        $targetMember->save();
 
         AuditLogService::log(
             $user,
             'security.manager_pin_updated',
-            'User',
-            (string)$targetUser->id,
-            ['target_user' => $targetUser->name]
+            'BusinessMember',
+            (string)$targetMember->id,
+            ['target_user' => $targetUser->name],
+            null,
+            $request->ip(),
+            $targetBranchId,
+            $businessId
         );
 
         return response()->json([
@@ -1437,7 +1688,10 @@ class BusinessController extends Controller
     public function revokeManagerPin(Request $request, int $id, int $memberId): JsonResponse
     {
         $context = app(TenantContext::class);
-        $businessId = $id ? (int)$id : $context->getBusinessId();
+        [$businessId, $contextError] = $this->resolveVerifiedBusinessId($context, $id);
+        if ($contextError) {
+            return $contextError;
+        }
         $user = $request->user();
 
         $currentMember = BusinessMember::where('business_id', $businessId)
@@ -1457,27 +1711,25 @@ class BusinessController extends Controller
             ->where('id', $memberId)
             ->firstOrFail();
 
-        if ($context->isBranchRestricted()) {
-            $memberBranchIds = $targetMember->branchMembers->pluck('affiliate_id')->map(fn ($b) => (int) $b)->all();
-            if (empty(array_intersect($memberBranchIds, $context->getAllowedBranchIds()))) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Akses cabang ditolak. Anggota staf berada di cabang lain.',
-                    'code' => 'BRANCH_ACCESS_DENIED',
-                ], 403);
-            }
+        $business = Business::findOrFail($businessId);
+        if ($denied = $this->authorizeManagerPinTarget($request, $business, $currentMember, $targetMember)) {
+            return $denied;
         }
 
         $targetUser = $targetMember->user;
-        $targetUser->manager_override_pin = null;
-        $targetUser->save();
+        $targetMember->manager_override_pin = null;
+        $targetMember->save();
 
         AuditLogService::log(
             $user,
             'security.manager_pin_revoked',
-            'User',
-            (string)$targetUser->id,
-            ['target_user' => $targetUser->name]
+            'BusinessMember',
+            (string)$targetMember->id,
+            ['target_user' => $targetUser->name],
+            null,
+            $request->ip(),
+            null,
+            $businessId
         );
 
         return response()->json([
@@ -1587,7 +1839,8 @@ class BusinessController extends Controller
             $branch->getBookingRules(),
             null,
             $request->ip(),
-            $branch->id
+            $branch->id,
+            (int) $branch->business_id
         );
 
         return response()->json([

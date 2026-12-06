@@ -20,10 +20,12 @@ use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class Phase1SecurityAndCollisionHardeningTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected User $ownerA;
@@ -107,6 +109,9 @@ class Phase1SecurityAndCollisionHardeningTest extends TestCase
             'business_member_id' => $memB->id,
             'affiliate_id' => $this->branchB->id,
         ]);
+
+        $this->openShiftFor($this->bizA, $this->branchA, $this->ownerA);
+        $this->openShiftFor($this->bizB, $this->branchB, $this->ownerB);
     }
 
     public function test_two_independent_tenants_can_process_payments_without_collision(): void
@@ -318,6 +323,6 @@ class Phase1SecurityAndCollisionHardeningTest extends TestCase
 
         $resp2->assertStatus(200);
         $this->assertTrue($resp2->json('data.is_idempotent'));
-        $this->assertEquals($txId, $resp2->json('data.transaction_id'));
+        $this->assertEquals($txId, $resp2->json('data.payment.id'));
     }
 }

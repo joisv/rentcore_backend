@@ -16,6 +16,7 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 /**
@@ -34,6 +35,7 @@ use Tests\TestCase;
  */
 class TransferredInventoryBranchVisibilityTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Business $business;
@@ -73,6 +75,13 @@ class TransferredInventoryBranchVisibilityTest extends TestCase
         $this->staffMain = $this->makeStaff('staff.main@visibility.test', $this->mainStore);
         $this->staffX = $this->makeStaff('staff.x@visibility.test', $this->branchA);
         $this->staffOtherA = $this->makeStaff('staff.other.a@visibility.test', $this->branchA);
+
+        $this->openShiftFor($this->business, $this->mainStore, $this->staffMain);
+        $this->openShiftFor($this->business, $this->branchA, $this->staffX);
+        $this->openShiftFor($this->business, $this->branchC, $this->staffX);
+
+        $this->openShiftFor($this->business, $this->mainStore, $this->staffMain);
+        $this->openShiftFor($this->business, $this->branchA, $this->staffX);
 
         $foreignOwner = $this->makeUser('foreign.owner@visibility.test', 'owner');
         $this->foreignBusiness = Business::create(['name' => 'Foreign', 'slug' => 'foreign', 'owner_id' => $foreignOwner->id, 'is_active' => true]);

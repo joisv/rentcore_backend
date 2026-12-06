@@ -12,10 +12,12 @@ use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
 use Laravel\Sanctum\Sanctum;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class CashierClosingTenantTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     public function test_cashier_only_sees_transactions_for_their_own_branch(): void
@@ -54,6 +56,9 @@ class CashierClosingTenantTest extends TestCase
             'is_active' => true,
         ]);
 
+        $business = $this->provisionTenantFor($affiliateA, $cashierA);
+        $this->attachMemberToBusiness($business, $affiliateB, $cashierB);
+
         $superAdmin = User::create([
             'name' => 'Super Admin',
             'email' => 'superadmin@rentcore.id',
@@ -64,6 +69,7 @@ class CashierClosingTenantTest extends TestCase
         ]);
 
         $customer = Customer::create([
+            'business_id' => $business->id,
             'name' => 'Pelanggan Uji',
             'phone' => '081234567890',
         ]);
@@ -76,6 +82,7 @@ class CashierClosingTenantTest extends TestCase
 
         // 3. Create Booking & Transaction in Branch A
         $bookingA = Booking::create([
+            'business_id' => $business->id,
             'booking_code' => 'RC-261010-0001',
             'affiliate_id' => $affiliateA->id,
             'customer_id' => $customer->id,
@@ -92,6 +99,8 @@ class CashierClosingTenantTest extends TestCase
         ]);
 
         PaymentTransaction::create([
+            'business_id' => $business->id,
+            'branch_id' => $affiliateA->id,
             'transaction_code' => 'TX-261010-0001',
             'receipt_number' => 'REC-GNT-261010-0001',
             'booking_id' => $bookingA->id,
@@ -104,6 +113,7 @@ class CashierClosingTenantTest extends TestCase
 
         // 4. Create Booking & Transaction in Branch B
         $bookingB = Booking::create([
+            'business_id' => $business->id,
             'booking_code' => 'RC-261010-0002',
             'affiliate_id' => $affiliateB->id,
             'customer_id' => $customer->id,
@@ -120,6 +130,8 @@ class CashierClosingTenantTest extends TestCase
         ]);
 
         PaymentTransaction::create([
+            'business_id' => $business->id,
+            'branch_id' => $affiliateB->id,
             'transaction_code' => 'TX-261010-0002',
             'receipt_number' => 'REC-SLR-261010-0002',
             'booking_id' => $bookingB->id,
@@ -146,7 +158,8 @@ class CashierClosingTenantTest extends TestCase
 
         // 7. Test Super Admin (Should see aggregated network revenue: 700,000 IDR)
         Sanctum::actingAs($superAdmin);
-        $responseAdmin = $this->getJson('/api/v1/cashier/closing-summary');
+        $responseAdmin = $this->withHeader('X-Business-Id', (string) $business->id)
+            ->getJson('/api/v1/cashier/closing-summary');
         $responseAdmin->assertStatus(200)
             ->assertJsonPath('data.total_revenue', 700000)
             ->assertJsonPath('data.total_transactions', 2);

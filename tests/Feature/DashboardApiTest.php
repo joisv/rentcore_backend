@@ -13,16 +13,19 @@ use App\Models\PaymentTransaction;
 use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class DashboardApiTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Affiliate $affiliateA;
     protected Affiliate $affiliateB;
     protected User $staffA;
     protected AssetModel $model;
+    protected \App\Models\Business $business;
 
     protected function setUp(): void
     {
@@ -51,13 +54,18 @@ class DashboardApiTest extends TestCase
             'is_active' => true,
         ]);
 
+        $this->business = $this->provisionTenantFor($this->affiliateA, $this->staffA);
+        $this->affiliateB->update(['business_id' => $this->business->id]);
+
         $cat = AssetCategory::create([
+            'business_id' => $this->business->id,
             'name' => 'Smartphones',
             'slug' => 'smartphones',
             'is_active' => true,
         ]);
 
         $this->model = AssetModel::create([
+            'business_id' => $this->business->id,
             'category_id' => $cat->id,
             'name' => 'iPhone 15 Pro 128GB',
             'slug' => 'iphone-15-pro-128gb',
@@ -72,6 +80,7 @@ class DashboardApiTest extends TestCase
     {
         // Affiliate A assets: 2 ready, 1 rented, 1 maintenance (total 4)
         Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateA->id,
             'model_id' => $this->model->id,
             'asset_code' => 'MTR-001',
@@ -79,6 +88,7 @@ class DashboardApiTest extends TestCase
             'status' => 'ready',
         ]);
         Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateA->id,
             'model_id' => $this->model->id,
             'asset_code' => 'MTR-002',
@@ -86,6 +96,7 @@ class DashboardApiTest extends TestCase
             'status' => 'ready',
         ]);
         Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateA->id,
             'model_id' => $this->model->id,
             'asset_code' => 'MTR-003',
@@ -93,6 +104,7 @@ class DashboardApiTest extends TestCase
             'status' => 'rented',
         ]);
         Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateA->id,
             'model_id' => $this->model->id,
             'asset_code' => 'MTR-004',
@@ -102,6 +114,7 @@ class DashboardApiTest extends TestCase
 
         // Affiliate B asset (should NOT be counted for staff A)
         Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateB->id,
             'model_id' => $this->model->id,
             'asset_code' => 'SGG-001',
@@ -126,6 +139,7 @@ class DashboardApiTest extends TestCase
     public function test_kpi_calculates_today_revenue_and_overdue_alerts(): void
     {
         $customer = Customer::create([
+            'business_id' => $this->business->id,
             'name' => 'Ahmad Pelanggan',
             'phone' => '081234567890',
         ]);
@@ -142,6 +156,7 @@ class DashboardApiTest extends TestCase
 
         // 1 overdue booking (ended 2 hours ago)
         $booking = Booking::create([
+            'business_id' => $this->business->id,
             'booking_code' => 'BK-TEST-DASH',
             'affiliate_id' => $this->affiliateA->id,
             'customer_id' => $customer->id,
@@ -171,6 +186,8 @@ class DashboardApiTest extends TestCase
 
         // Payment today
         PaymentTransaction::create([
+            'business_id' => $this->business->id,
+            'branch_id' => $this->affiliateA->id,
             'transaction_code' => 'TX-261011-0001',
             'booking_id' => $booking->id,
             'payment_method_id' => $pm->id,
@@ -224,6 +241,7 @@ class DashboardApiTest extends TestCase
         ]);
 
         $booking = Booking::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateA->id,
             'customer_id' => $cust->id,
             'created_by' => $this->staffA->id,

@@ -42,22 +42,16 @@ class TransferController extends Controller
 
         $isOwner = $membership ? $membership->isOwner() : false;
         $userBranchIds = $user->getBranchIdsForBusiness($businessId);
-        $isAllBranches = $request->boolean('all_branches')
-            || in_array((string) $request->get('branch_id'), ['all', '-1'], true);
-
-        if ($tenantContext->isBranchRestricted() && $isAllBranches) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat mutasi seluruh cabang.',
-                'code' => 'BRANCH_ACCESS_DENIED',
-            ], 403);
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            !$tenantContext->isBranchRestricted()
+        );
+        if ($scope['error']) {
+            return $scope['error'];
         }
 
-        $activeBranchId = $isAllBranches
-            ? null
-            : ($request->filled('branch_id') && is_numeric($request->get('branch_id'))
-                ? (int) $request->get('branch_id')
-                : $tenantContext->getBranchId());
+        $activeBranchId = $scope['branch_id'];
 
         $query = InventoryTransfer::with([
             'asset.model.category',
@@ -301,12 +295,8 @@ class TransferController extends Controller
                 ]);
             }
 
-            $datePrefix = Carbon::now()->format('ymd');
-            $countToday = InventoryTransfer::withoutGlobalScopes()
-                ->where('business_id', $businessId)
-                ->whereDate('created_at', Carbon::today())
-                ->count() + 1;
-            $transferCode = sprintf('TRF-%s-%04d', $datePrefix, $countToday);
+            $datePrefix = \App\Services\TimezoneService::businessDatePrefix($toAffiliate->business);
+            $transferCode = sprintf('TRF-%s-%s', $datePrefix, strtoupper(substr((string) \Illuminate\Support\Str::ulid(), -8)));
 
             // Owner-initiated transfers auto-approve to 'in_transit'
             // Staff / Admin requests enter 'pending' requiring Owner approval

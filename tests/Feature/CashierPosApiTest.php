@@ -15,14 +15,17 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class CashierPosApiTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Affiliate $affiliateA;
     protected Affiliate $affiliateB;
+    protected \App\Models\Business $business;
     protected User $cashierA;
     protected User $cashierB;
     protected PaymentMethod $cashMethod;
@@ -67,6 +70,11 @@ class CashierPosApiTest extends TestCase
             'is_active' => true,
         ]);
 
+        $this->business = $this->provisionTenantFor($this->affiliateA, $this->cashierA);
+        $this->attachMemberToBusiness($this->business, $this->affiliateB, $this->cashierB);
+        $this->openShiftFor($this->business, $this->affiliateA, $this->cashierA);
+        $this->openShiftFor($this->business, $this->affiliateB, $this->cashierB);
+
         $this->cashMethod = PaymentMethod::create([
             'code' => 'CASH',
             'name' => 'Tunai',
@@ -80,12 +88,14 @@ class CashierPosApiTest extends TestCase
         ]);
 
         $cat = AssetCategory::create([
+            'business_id' => $this->business->id,
             'name' => 'Smartphones',
             'slug' => 'smartphones',
             'is_active' => true,
         ]);
 
         $this->model = AssetModel::create([
+            'business_id' => $this->business->id,
             'category_id' => $cat->id,
             'brand' => 'Apple',
             'name' => 'iPhone 15 Pro 256GB',
@@ -103,6 +113,7 @@ class CashierPosApiTest extends TestCase
         ]);
 
         $this->assetA = Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateA->id,
             'model_id' => $this->model->id,
             'asset_code' => 'AST-IP15P-MTR-01',
@@ -113,6 +124,7 @@ class CashierPosApiTest extends TestCase
         ]);
 
         $customer = Customer::create([
+            'business_id' => $this->business->id,
             'name' => 'Ahmad Fauzi',
             'phone' => '081234567890',
             'address' => 'Jl. Pejanggik No. 45, Mataram',
@@ -120,6 +132,7 @@ class CashierPosApiTest extends TestCase
 
         // Create an unpaid booking for Branch A
         $this->bookingA = Booking::create([
+            'business_id' => $this->business->id,
             'booking_code' => 'RC-261011-0001',
             'affiliate_id' => $this->affiliateA->id,
             'customer_id' => $customer->id,
@@ -253,7 +266,7 @@ class CashierPosApiTest extends TestCase
                 'cash_received' => 350000.00,
             ]);
 
-        $response->assertStatus(403);
+        $response->assertStatus(404);
     }
 
     public function test_booking_creation_with_customer_address_saves_address(): void
@@ -261,6 +274,7 @@ class CashierPosApiTest extends TestCase
         $token = $this->cashierA->createToken('test')->plainTextToken;
 
         $newAsset = Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateA->id,
             'model_id' => $this->model->id,
             'asset_code' => 'AST-IP15P-MTR-02',
@@ -298,6 +312,7 @@ class CashierPosApiTest extends TestCase
         $token = $this->cashierA->createToken('test')->plainTextToken;
 
         $readyAsset = Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliateA->id,
             'model_id' => $this->model->id,
             'asset_code' => 'AST-IP15P-MTR-03',

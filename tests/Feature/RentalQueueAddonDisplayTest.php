@@ -20,10 +20,12 @@ use App\Tenancy\TenantContext;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class RentalQueueAddonDisplayTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected User $owner;
@@ -82,6 +84,7 @@ class RentalQueueAddonDisplayTest extends TestCase
 
         $this->owner->update(['affiliate_id' => $this->branch->id]);
         app(TenantContext::class)->set($this->business, $member, $this->branch);
+        $this->openShiftFor($this->business, $this->branch, $this->owner);
 
         $this->smartphoneCategory = AssetCategory::create([
             'business_id' => $this->business->id,

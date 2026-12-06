@@ -8,12 +8,15 @@ use App\Models\AssetModel;
 use App\Models\Booking;
 use App\Models\PaymentTransaction;
 use App\Services\TimezoneService;
+use App\Services\LateFeeCalculatorService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class DashboardController extends Controller
 {
+    public function __construct(protected LateFeeCalculatorService $lateFeeCalculator) {}
+
     /**
      * Retrieve counter KPI statistics and alert queues for the mobile home dashboard.
      * Respects multi-tenant franchise isolation.
@@ -27,72 +30,19 @@ class DashboardController extends Controller
 
         $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
         $isOwner = $member ? $member->isOwner() : ($isSuperAdmin || ($user && $user->isPlatformAdmin()));
-        $isStaff = $member ? $member->isStaff() : ($user && $user->isStaff());
 
-        // Resolve requested branch from query parameter or header
-        $isAllBranches = $request->boolean('all_branches') || $request->get('branch_id') === 'all' || $request->get('branch_id') === '-1';
-        $rawHeaderBranch = $request->header('X-Branch-Id');
-        $effectiveHeaderBranch = ($rawHeaderBranch !== null && $rawHeaderBranch !== '') ? $rawHeaderBranch : null;
-        $rawBranchId = $isAllBranches ? null : ($request->get('branch_id') ?? $request->get('affiliate_id') ?? $effectiveHeaderBranch);
-        $requestedBranchId = ($rawBranchId !== null && $rawBranchId !== '') ? (int)$rawBranchId : null;
-        $targetBranchId = null;
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            !$tenantContext->isBranchRestricted() && $isOwner
+        );
+        if ($scope['error']) {
+            return $scope['error'];
+        }
 
-        // Authorize branch scope
-        if ($user && ($tenantContext->isBranchRestricted() || $isStaff || !$isOwner)) {
-            if ($isAllBranches) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat KPI konsolidasi seluruh cabang.',
-                    'code' => 'BRANCH_ACCESS_DENIED',
-                ], 403);
-            }
-
-            $allowedBranches = $tenantContext->getAllowedBranchIds();
-            if (empty($allowedBranches)) {
-                $allowedBranches = $user->getBranchIdsForBusiness($businessId);
-            }
-            if (empty($allowedBranches) && $user->affiliate_id) {
-                $allowedBranches = [(int)$user->affiliate_id];
-            }
-
-            if ($requestedBranchId !== null) {
-                if (!in_array($requestedBranchId, $allowedBranches, true)) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat data cabang ini.',
-                        'code' => 'BRANCH_ACCESS_DENIED',
-                    ], 403);
-                }
-                $targetBranchId = $requestedBranchId;
-            } else {
-                $targetBranchId = !empty($allowedBranches) ? $allowedBranches[0] : ($user->affiliate_id ? (int)$user->affiliate_id : null);
-            }
-        } else {
-            // Business Owner / Platform Admin: specific branch or consolidated (null)
-            if ($requestedBranchId !== null) {
-                if ($businessId) {
-                    $branchValid = \App\Models\Affiliate::where('id', $requestedBranchId)
-                        ->where('business_id', $businessId)
-                        ->where('is_active', true)
-                        ->exists();
-
-                    if (!$branchValid) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => 'Cabang tidak valid untuk bisnis rental ini.',
-                            'code' => 'INVALID_BRANCH',
-                        ], 422);
-                    }
-                }
-                $targetBranchId = $requestedBranchId;
-            } else {
-                // If legacy user without business context
-                if (!$businessId && $user && $user->affiliate_id && !$isSuperAdmin) {
-                    $targetBranchId = (int)$user->affiliate_id;
-                } else {
-                    $targetBranchId = null; // Consolidated
-                }
-            }
+        $targetBranchId = $scope['branch_id'];
+        if (!$businessId && $targetBranchId === null && $user?->affiliate_id) {
+            $targetBranchId = (int) $user->affiliate_id;
         }
 
         $business = $businessId ? \App\Models\Business::find($businessId) : null;
@@ -139,24 +89,24 @@ class DashboardController extends Controller
         $pendingPickupCount = (clone $bookingQuery)->whereIn('status', ['booked', 'reserved', 'confirmed'])->count();
         $activeRentals = $unitsRented;
 
-        $overdueBookings = (clone $bookingQuery)->with(['customer', 'items.asset.model'])
+        $overdueQuery = (clone $bookingQuery)
             ->where('status', 'rented')
-            ->where('end_at', '<', $now)
+            ->where('end_at', '<', $now);
+
+        $overdueCount = (clone $overdueQuery)->count();
+
+        $overdueBookings = (clone $overdueQuery)
+            ->with(['business', 'customer', 'items.asset.model', 'items.assetModel'])
             ->orderBy('end_at', 'asc')
+            ->limit(20)
             ->get();
 
-        $overdueCount = $overdueBookings->count();
-
-        // Format overdue alerts with calculated late duration and running fee
-        $overdueList = $overdueBookings->map(function ($booking) use ($now) {
-            $endAt = Carbon::parse($booking->end_at);
-            $lateMinutes = $endAt->diffInMinutes($now);
+        // Format overdue alerts with the authoritative contract/policy fee.
+        $overdueList = $overdueBookings->map(function ($booking) use ($tz) {
+            $breakdown = $this->lateFeeCalculator->calculate($booking);
+            $lateMinutes = (int) ($breakdown['raw_overdue_minutes'] ?? 0);
             $hours = intdiv($lateMinutes, 60);
             $mins = $lateMinutes % 60;
-
-            // Penalty running: 60-min tolerance
-            $billableHours = max(0, (int)ceil(($lateMinutes - 60) / 60));
-            $runningFee = $billableHours * 15000;
 
             $firstItem = $booking->items->first();
             $unitName = $firstItem?->asset?->model?->name ?? ($firstItem?->asset?->asset_code ?? 'Unit Gadget');
@@ -170,8 +120,8 @@ class DashboardController extends Controller
                 'unit_image_url' => $firstItem?->asset?->model?->image_url,
                 'late_duration_text' => sprintf('%02d jam %02d mnt', $hours, $mins),
                 'late_minutes' => $lateMinutes,
-                'running_penalty' => $runningFee,
-                'end_at' => $endAt->format('d M Y, H:i'),
+                'running_penalty' => (float) ($breakdown['calculated_fee'] ?? 0),
+                'end_at' => Carbon::parse($booking->end_at)->setTimezone($tz)->format('d M Y, H:i'),
                 'collateral_type' => $booking->collateral_type,
                 'collateral_type_id' => $booking->collateral_type_id,
                 'collateral_type_name' => $booking->collateral_type_name,
@@ -181,16 +131,24 @@ class DashboardController extends Controller
         });
 
         // 3. Imminent Returns (within next 4 hours)
+        $tzAbbr = match ($tz) {
+            'Asia/Makassar' => 'WITA',
+            'Asia/Jayapura' => 'WIT',
+            'Asia/Jakarta' => 'WIB',
+            default => Carbon::now($tz)->format('T'),
+        };
         $imminentReturns = (clone $bookingQuery)->with(['customer', 'items.asset.model'])
             ->where('status', 'rented')
             ->whereBetween('end_at', [$now, (clone $now)->addHours(4)])
             ->orderBy('end_at', 'asc')
             ->limit(5)
             ->get()
-            ->map(function ($booking) {
+            ->map(function ($booking) use ($tz, $tzAbbr) {
                 $firstItem = $booking->items->first();
                 $unitName = $firstItem?->asset?->model?->name ?? ($firstItem?->asset?->asset_code ?? 'Unit Gadget');
-                $expectedReturn = $booking->end_at ? Carbon::parse($booking->end_at)->format('H:i \W\I\B') : '-';
+                $expectedReturn = $booking->end_at
+                    ? Carbon::parse($booking->end_at)->setTimezone($tz)->format('H:i') . ' ' . $tzAbbr
+                    : '-';
 
                 return [
                     'booking_id' => $booking->id,

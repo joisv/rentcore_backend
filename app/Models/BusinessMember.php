@@ -15,10 +15,15 @@ class BusinessMember extends Model
         'business_id',
         'user_id',
         'role',
+        'manager_override_pin',
         'is_active',
         'invited_by',
         'joined_at',
         'left_at',
+    ];
+
+    protected $hidden = [
+        'manager_override_pin',
     ];
 
     protected $casts = [

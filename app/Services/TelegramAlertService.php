@@ -5,6 +5,7 @@ namespace App\Services;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -50,14 +51,19 @@ class TelegramAlertService
         }
 
         $dedupeKey = 'tg_err:' . md5(get_class($e) . '|' . $e->getFile() . '|' . $e->getLine());
-        if (! Cache::add($dedupeKey, true, now()->addMinutes(5))) {
-            return false;
+        try {
+            // Use file cache so database outages never break deduplication or silence alerts
+            if (! Cache::store('file')->add($dedupeKey, true, now()->addMinutes(5))) {
+                return false;
+            }
+        } catch (Throwable) {
+            // Never let cache/filesystem failures silence 500 alerts
         }
 
         $message = $this->formatExceptionMessage($e, $request);
 
         try {
-            $response = Http::timeout(3)->post("https://api.telegram.org/bot{$token}/sendMessage", [
+            $response = Http::connectTimeout(1)->timeout(2)->post("https://api.telegram.org/bot{$token}/sendMessage", [
                 'chat_id' => $chatId,
                 'text' => $message,
             ]);
@@ -129,11 +135,12 @@ class TelegramAlertService
         $appName = (string) config('app.name', 'SewaKasir');
         $appEnv = (string) config('app.env', 'local');
         $exceptionClass = get_class($e);
-        $errorMessage = Str::limit(trim($e->getMessage()) !== '' ? $e->getMessage() : '(no message)', 600);
+        $errorMessage = $this->sanitizeExceptionMessage($e);
         $location = $e->getFile() . ':' . $e->getLine();
 
         $method = $request?->method() ?? 'CLI';
-        $url = $request?->fullUrl() ?? 'console';
+        // Strip query string parameters so tokens/PII in URLs are never sent to Telegram
+        $url = $request?->url() ?? 'console';
 
         $userId = $request?->user()?->id ?? 'guest';
         $businessId = $request?->header('X-Business-Id')
@@ -150,5 +157,30 @@ class TelegramAlertService
             "User ID: {$userId} | Business ID: {$businessId}",
             "Time: {$timestamp}",
         ]);
+    }
+
+    protected function sanitizeExceptionMessage(Throwable $e): string
+    {
+        $raw = trim($e->getMessage());
+        if ($raw === '') {
+            return '(no message)';
+        }
+
+        // Strip SQL query + bound parameter dumps from QueryException or wrapped SQL errors
+        $sanitized = preg_replace('/\s*\((?:Connection:[^)]*,\s*)?SQL:.*\)\s*$/is', '', $raw) ?? $raw;
+        if ($e instanceof QueryException) {
+            $sanitized = preg_replace('/Duplicate entry\s+\'[^\']*\'/i', "Duplicate entry '[REDACTED]'", $sanitized) ?? $sanitized;
+        }
+
+        // Strip emails, bearer tokens, inline credentials/PII key-value pairs, phones, and long IDs (NIK/card)
+        $sanitized = preg_replace('/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', '[REDACTED_EMAIL]', $sanitized) ?? $sanitized;
+        $sanitized = preg_replace('/(Bearer\s+)[A-Za-z0-9\-._~+\/=|]+/i', '$1[REDACTED]', $sanitized) ?? $sanitized;
+        $sanitized = preg_replace('/\b(password|passwd|pin|token|secret|authorization|api_key|nik|ktp|id_number|phone)\s*[:=]\s*["\']?[^\s,"\'&}\]]+["\']?/i', '$1=[REDACTED]', $sanitized) ?? $sanitized;
+        $sanitized = preg_replace('/(?<!\w)(?:\+?62|0)\d[\d\-\s]{8,14}\d(?!\w)/', '[REDACTED_PHONE]', $sanitized) ?? $sanitized;
+        $sanitized = preg_replace('/\b\d{12,20}\b/', '[REDACTED_ID]', $sanitized) ?? $sanitized;
+
+        $sanitized = trim($sanitized);
+
+        return Str::limit($sanitized !== '' ? $sanitized : '(no message)', 600);
     }
 }

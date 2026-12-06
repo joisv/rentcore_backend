@@ -20,7 +20,8 @@ use Illuminate\Validation\ValidationException;
 class ExchangeService
 {
     public function __construct(
-        protected PricingService $pricingService
+        protected PricingService $pricingService,
+        protected BookingAvailabilityService $availabilityService
     ) {}
 
     /**
@@ -248,6 +249,27 @@ class ExchangeService
                 ]);
             }
 
+            // The replacement must also be free for the remaining rental window.
+            // shortcut: turnaround_buffer_minutes is not persisted yet; add the buffer here when the schema lands.
+            $windowStart = Carbon::parse($booking->start_at);
+            if ($windowStart->lt(Carbon::now())) {
+                $windowStart = Carbon::now();
+            }
+            $windowEnd = Carbon::parse($booking->end_at);
+            if ($windowEnd->lte($windowStart)) {
+                $windowEnd = $windowStart->copy()->addMinute();
+            }
+
+            $this->availabilityService->assertAssetsAvailableForWindow(
+                (int) $booking->affiliate_id,
+                (int) $booking->business_id,
+                [$newAsset],
+                $windowStart,
+                $windowEnd,
+                (int) $booking->id,
+                'new_asset_id'
+            );
+
             // 6. Security Guard: iCloud / FRP Sign-Out Verification for Apple/Samsung hardware
             $oldModel = $oldAsset->model;
             $requiresFrp = false;
@@ -378,12 +400,9 @@ class ExchangeService
                     ? (string)$data['notes']
                     : ('Pelunasan selisih upgrade tukar unit dari ' . ($oldModel->name ?? 'Unit Lama') . ' ke ' . ($newModel->name ?? 'Unit Baru'));
 
-                $datePrefix = Carbon::now()->format('ymd');
-                $countToday = PaymentTransaction::withoutGlobalScopes()
-                    ->whereDate('created_at', Carbon::today())
-                    ->count() + 1;
-                $txCode = sprintf('TX-EXC-%s-%04d', $datePrefix, $countToday);
-                $receiptNumber = sprintf('REC-EXC-%s-%s-%04d', $booking->affiliate->code ?? 'CTR', $datePrefix, $booking->id);
+                $datePrefix = TimezoneService::businessDatePrefix($booking->business);
+                $txCode = sprintf('TX-EXC-%s-%s', $datePrefix, strtoupper(substr((string) Str::ulid(), -8)));
+                $receiptNumber = sprintf('REC-EXC-%s-%s-%s', $booking->affiliate->code ?? 'CTR', $datePrefix, strtoupper(substr((string) Str::ulid(), -6)));
 
                 $paymentTx = PaymentTransaction::create([
                     'business_id' => $booking->business_id,
@@ -439,12 +458,22 @@ class ExchangeService
             $newBookingItem = BookingItem::create([
                 'booking_id' => $booking->id,
                 'asset_id' => $newAsset->id,
+                'asset_model_id' => $newAsset->model_id,
+                'item_type' => $oldBookingItem->item_type ?? 'primary',
                 'unit_price' => $newUnitRate,
                 'duration_unit' => $durationUnit,
                 'duration_value' => $durationValue,
                 'rate_snapshot' => $newSnapshot,
                 'status' => 'active',
             ]);
+
+            // Keep bookings.asset_unit_id / asset_model_id synced so old unit is released from availability checks
+            if (($oldBookingItem->item_type ?? 'primary') === 'primary' || (int) $booking->asset_unit_id === (int) $oldAsset->id) {
+                $booking->update([
+                    'asset_unit_id' => $newAsset->id,
+                    'asset_model_id' => $newAsset->model_id,
+                ]);
+            }
 
             // 14. Create RentalUnitExchange Record
             $exchange = RentalUnitExchange::create([
@@ -515,7 +544,7 @@ class ExchangeService
                 ]),
                 'payment' => $paymentTx,
                 'receipt_data' => [
-                    'receipt_number' => $paymentTx?->receipt_number ?? sprintf('REC-EXC-%s-%s-%04d', $booking->affiliate->code ?? 'CTR', Carbon::now()->format('ymd'), $booking->id),
+                    'receipt_number' => $paymentTx?->receipt_number ?? sprintf('REC-EXC-%s-%s-%04d', $booking->affiliate->code ?? 'CTR', TimezoneService::businessDatePrefix($booking->business), $booking->id),
                     'booking_code' => $booking->booking_code,
                     'customer_name' => $booking->customer?->name,
                     'customer_phone' => $booking->customer?->phone,

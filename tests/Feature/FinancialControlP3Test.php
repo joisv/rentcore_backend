@@ -13,10 +13,12 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class FinancialControlP3Test extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Business $business;
@@ -86,6 +88,7 @@ class FinancialControlP3Test extends TestCase
             'business_id' => $this->business->id,
             'user_id' => $this->manager->id,
             'role' => 'admin',
+            'manager_override_pin' => password_hash('889900', PASSWORD_BCRYPT),
         ]);
 
         BusinessMember::create([
@@ -93,6 +96,8 @@ class FinancialControlP3Test extends TestCase
             'user_id' => $this->staff->id,
             'role' => 'staff',
         ]);
+
+        $this->openShiftFor($this->business, $this->branchMataram, $this->staff);
 
         $this->customer = Customer::create([
             'business_id' => $this->business->id,
@@ -276,7 +281,7 @@ class FinancialControlP3Test extends TestCase
 
         $res2->assertStatus(200)
             ->assertJsonPath('data.is_idempotent', true)
-            ->assertJsonPath('data.transaction_id', $txId1);
+            ->assertJsonPath('data.payment.id', $txId1);
 
         // Ensure only 1 record exists in DB
         $count = PaymentTransaction::where('booking_id', $booking->id)->count();

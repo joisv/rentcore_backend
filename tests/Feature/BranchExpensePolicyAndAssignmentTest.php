@@ -104,6 +104,7 @@ class BranchExpensePolicyAndAssignmentTest extends TestCase
             'business_id' => $this->business->id,
             'user_id' => $this->manager->id,
             'role' => 'admin',
+            'manager_override_pin' => Hash::make('654321'),
             'is_active' => true,
         ]);
 
@@ -213,8 +214,8 @@ class BranchExpensePolicyAndAssignmentTest extends TestCase
         $setResp->assertOk()
             ->assertJsonPath('success', true);
 
-        $freshStaff = $this->staff->fresh();
-        $this->assertTrue(Hash::check('998877', $freshStaff->manager_override_pin));
+        $freshStaffMember = $this->staffMember->fresh();
+        $this->assertTrue(Hash::check('998877', $freshStaffMember->manager_override_pin));
 
         // 2. Owner revokes PIN
         $revokeResp = $this->actingAs($this->owner)
@@ -224,7 +225,7 @@ class BranchExpensePolicyAndAssignmentTest extends TestCase
         $revokeResp->assertOk()
             ->assertJsonPath('success', true);
 
-        $this->assertNull($this->staff->fresh()->manager_override_pin);
+        $this->assertNull($this->staffMember->fresh()->manager_override_pin);
     }
 
     public function test_owner_can_void_expense_and_audit_is_recorded(): void

@@ -372,8 +372,10 @@ class NoShowGracePeriodAndFloatingUnitTest extends TestCase
         $this->assertEquals($warningCountBefore, TenantNotification::where('type', 'booking.grace_warning')->count());
 
         // Advance past grace_expires_at (10:15:00)
+        $this->business->update(['auto_expire_paid_booking' => true]);
         Carbon::setTestNow(Carbon::parse('2026-11-18 10:15:00'));
         $this->artisan('bookings:process-no-show')->assertExitCode(0);
+        $this->artisan('bookings:process-late-pickups')->assertExitCode(0);
 
         $booking->refresh();
         $this->assertEquals('no_show', $booking->status);
@@ -422,7 +424,7 @@ class NoShowGracePeriodAndFloatingUnitTest extends TestCase
             'payment_status' => 'unpaid',
         ]);
 
-        $this->artisan('bookings:process-no-show')->assertExitCode(0);
+        $this->artisan('bookings:process-late-pickups')->assertExitCode(0);
 
         $booking->refresh();
         $this->assertEquals('booked', $booking->status);

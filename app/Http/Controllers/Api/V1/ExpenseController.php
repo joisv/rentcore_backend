@@ -34,64 +34,19 @@ class ExpenseController extends Controller
         $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
         $isOwner = $member ? $member->isOwner() : ($isSuperAdmin || ($user && $user->isPlatformAdmin()));
 
-        // Resolve requested branch
-        $isAllBranches = $request->boolean('all_branches')
-            || $request->get('branch_id') === 'all'
-            || $request->get('branch_id') === '-1';
-
-        $rawBranchId = $isAllBranches ? null : ($request->get('branch_id') ?? $request->get('affiliate_id') ?? $request->header('X-Branch-Id'));
-        $requestedBranchId = ($rawBranchId !== null && $rawBranchId !== '' && $rawBranchId !== 'all') ? (int)$rawBranchId : null;
-        $targetBranchId = null;
-
         $canAccessConsolidated = $tenantContext->canAccessConsolidated() || $isOwner || $isSuperAdmin;
 
-        if (!$canAccessConsolidated) {
-            $allowedBranches = $user ? $user->getBranchIdsForBusiness($businessId) : [];
-            if (empty($allowedBranches) && $user && $user->affiliate_id) {
-                $allowedBranches = [(int)$user->affiliate_id];
-            }
-
-            if ($isAllBranches) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat pengeluaran konsolidasi seluruh cabang.',
-                    'code' => 'BRANCH_ACCESS_DENIED',
-                ], 403);
-            }
-
-            if ($requestedBranchId !== null) {
-                if (!in_array($requestedBranchId, $allowedBranches, true)) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat pengeluaran cabang lain.',
-                        'code' => 'BRANCH_ACCESS_DENIED',
-                    ], 403);
-                }
-                $targetBranchId = $requestedBranchId;
-            } else {
-                $targetBranchId = !empty($allowedBranches) ? $allowedBranches[0] : ($user && $user->affiliate_id ? (int)$user->affiliate_id : null);
-            }
-        } else {
-            if (!$isAllBranches && $requestedBranchId !== null) {
-                if ($businessId) {
-                    $branchValid = Affiliate::where('id', $requestedBranchId)
-                        ->where('business_id', $businessId)
-                        ->where('is_active', true)
-                        ->exists();
-
-                    if (!$branchValid) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => 'Cabang tidak valid untuk bisnis ini.',
-                            'code' => 'INVALID_BRANCH',
-                        ], 422);
-                    }
-                }
-                $targetBranchId = $requestedBranchId;
-            } else {
-                $targetBranchId = null; // Consolidated
-            }
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            $canAccessConsolidated,
+            fallbackBranchId: !$businessId ? $user?->affiliate_id : null
+        );
+        if ($scope['error']) {
+            return $scope['error'];
         }
+
+        $targetBranchId = $scope['branch_id'];
 
         // Date filtering with timezone-awareness
         $startDate = $request->get('start_date');
@@ -112,29 +67,30 @@ class ExpenseController extends Controller
             $query->where('branch_id', $targetBranchId);
         }
 
-        $summaryExpenses = (clone $query)->get(['id', 'amount', 'category', 'payment_source', 'status']);
+        $summaryQuery = (clone $query)->whereNotIn('status', ['rejected', 'void']);
 
-        $totalExpenses = 0.00;
-        $cashDrawerExpenses = 0.00;
-        $categoryBreakdown = [];
+        $summaryTotals = $summaryQuery
+            ->selectRaw(
+                "COUNT(*) as total_count,
+                 COALESCE(SUM(amount), 0) as total_amount,
+                 COALESCE(SUM(CASE WHEN payment_source = 'cash_drawer' AND status IN ('approved', 'disbursed') THEN amount ELSE 0 END), 0) as cash_drawer_amount"
+            )
+            ->first();
 
-        foreach ($summaryExpenses as $exp) {
-            if ($exp->status === 'rejected' || $exp->status === 'void') {
-                continue;
-            }
-            $amt = (float)$exp->amount;
-            $totalExpenses += $amt;
-            if ($exp->payment_source === 'cash_drawer' && in_array($exp->status, ['approved', 'disbursed'])) {
-                $cashDrawerExpenses += $amt;
-            }
+        $totalExpenses = (float) ($summaryTotals->total_amount ?? 0);
+        $cashDrawerExpenses = (float) ($summaryTotals->cash_drawer_amount ?? 0);
 
-            $cat = $exp->category ?? 'other';
-            if (!isset($categoryBreakdown[$cat])) {
-                $categoryBreakdown[$cat] = ['count' => 0, 'total' => 0.00];
-            }
-            $categoryBreakdown[$cat]['count']++;
-            $categoryBreakdown[$cat]['total'] += $amt;
-        }
+        $categoryBreakdown = (clone $summaryQuery)
+            ->select('category', DB::raw('COUNT(*) as total_count'), DB::raw('SUM(amount) as total_amount'))
+            ->groupBy('category')
+            ->get()
+            ->mapWithKeys(fn ($row) => [
+                ($row->category ?? 'other') => [
+                    'count' => (int) $row->total_count,
+                    'total' => (float) $row->total_amount,
+                ],
+            ])
+            ->all();
 
         $perPage = max(1, min(50, (int) $request->get('per_page', 50)));
         $expensesPaginator = $query->latest('created_at')->paginate($perPage);
@@ -151,7 +107,7 @@ class ExpenseController extends Controller
                 'summary' => [
                     'total_expenses' => $totalExpenses,
                     'cash_drawer_expenses' => $cashDrawerExpenses,
-                    'count' => $summaryExpenses->count(),
+                    'count' => (int) ($summaryTotals->total_count ?? 0),
                     'by_category' => empty($categoryBreakdown) ? (object)[] : $categoryBreakdown,
                     'categories' => empty($categoryBreakdown) ? (object)[] : $categoryBreakdown,
                 ],
@@ -196,6 +152,10 @@ class ExpenseController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        $receiptRule = $request->hasFile('receipt_image')
+            ? ['nullable', 'file', 'mimes:jpg,jpeg,png,webp,pdf', 'max:5120']
+            : ['nullable', 'string'];
+
         $validated = $request->validate([
             'title' => 'required|string|max:255',
             'amount' => 'required|numeric|min:100',
@@ -204,7 +164,7 @@ class ExpenseController extends Controller
             'branch_id' => 'nullable|integer',
             'notes' => 'nullable|string',
             'manager_pin' => 'nullable|string',
-            'receipt_image' => 'nullable',
+            'receipt_image' => $receiptRule,
         ]);
 
         $user = $request->user();
@@ -279,27 +239,30 @@ class ExpenseController extends Controller
         // Handle image upload if provided
         $imagePath = null;
         if ($request->hasFile('receipt_image')) {
-            $imagePath = $request->file('receipt_image')->store('receipt_expenses', 'public');
-        } elseif (!empty($validated['receipt_image']) && is_string($validated['receipt_image'])) {
-            $photoData = $validated['receipt_image'];
-            $ext = 'jpg';
-            if (preg_match('/^data:image\/(\w+);base64,/', $photoData, $matches)) {
-                $photoData = substr($photoData, strpos($photoData, ',') + 1);
-                $ext = strtolower($matches[1]);
+            $imagePath = $request->file('receipt_image')->store('receipt_expenses', 'local');
+        } elseif (!empty($validated['receipt_image'])) {
+            $photoData = (string) $validated['receipt_image'];
+            if (!preg_match('/^data:image\/(jpeg|jpg|png|webp);base64,/i', $photoData, $matches)) {
+                throw ValidationException::withMessages([
+                    'receipt_image' => ['Format gambar bukti tidak valid. Gunakan JPG, PNG, atau WEBP base64.'],
+                ]);
             }
-            $decoded = base64_decode($photoData);
-            if ($decoded !== false) {
-                $filename = 'exp_' . time() . '_' . Str::random(8) . '.' . $ext;
-                $imagePath = 'receipt_expenses/' . $filename;
-                Storage::disk('local')->put($imagePath, $decoded);
+
+            $decoded = base64_decode(substr($photoData, strpos($photoData, ',') + 1), true);
+            if ($decoded === false || strlen($decoded) > 5 * 1024 * 1024) {
+                throw ValidationException::withMessages([
+                    'receipt_image' => ['Gambar bukti tidak valid atau melebihi 5 MB.'],
+                ]);
             }
+
+            $ext = strtolower($matches[1]) === 'jpeg' ? 'jpg' : strtolower($matches[1]);
+            $filename = 'exp_' . time() . '_' . Str::random(8) . '.' . $ext;
+            $imagePath = 'receipt_expenses/' . $filename;
+            Storage::disk('local')->put($imagePath, $decoded);
         }
 
-        $datePrefix = Carbon::now()->format('ymd');
-        $countToday = BranchExpense::where('business_id', $businessId)
-            ->whereDate('created_at', Carbon::today())
-            ->count() + 1;
-        $expenseNumber = sprintf('EXP-%s-%s-%04d-%s', $branch->code ?? 'CBG', $datePrefix, $countToday, strtoupper(Str::random(3)));
+        $datePrefix = TimezoneService::businessDatePrefix($business);
+        $expenseNumber = sprintf('EXP-%s-%s-%s', $branch->code ?? 'CBG', $datePrefix, strtoupper(substr((string) Str::ulid(), -8)));
 
         $shiftId = null;
         $disbursedAt = null;
@@ -392,6 +355,14 @@ class ExpenseController extends Controller
         $user = $request->user();
         $tenantContext = app(TenantContext::class);
         $expense = BranchExpense::findOrFail($id);
+
+        if (!in_array($expense->status, ['pending', 'pending_approval'], true)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Hanya pengeluaran berstatus pending yang dapat disetujui.',
+                'code' => 'EXPENSE_INVALID_STATUS',
+            ], 422);
+        }
 
         if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int)$expense->branch_id)) {
             return response()->json([
@@ -555,10 +526,6 @@ class ExpenseController extends Controller
         }
 
         $disk = 'local';
-        if (!Storage::disk('local')->exists($expense->receipt_image_path) && Storage::disk('public')->exists($expense->receipt_image_path)) {
-            $disk = 'public'; // Backward compatibility for legacy uploads
-        }
-
         if (!Storage::disk($disk)->exists($expense->receipt_image_path)) {
             return response()->json([
                 'success' => false,

@@ -25,6 +25,7 @@ class ProductionReadinessStep2Test extends TestCase
     {
         parent::setUp();
         Cache::flush();
+        Cache::store('file')->flush();
     }
 
     public function test_telegram_alert_skips_expected_client_and_4xx_exceptions(): void

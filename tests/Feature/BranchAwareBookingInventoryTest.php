@@ -16,10 +16,12 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class BranchAwareBookingInventoryTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Business $businessA;
@@ -129,6 +131,9 @@ class BranchAwareBookingInventoryTest extends TestCase
             'business_member_id' => $bmA2->id,
             'affiliate_id' => $this->branchA2->id,
         ]);
+
+        $this->openShiftFor($this->businessA, $this->branchA1, $this->staffA1);
+        $this->openShiftFor($this->businessA, $this->branchA2, $this->staffA2);
 
         // 3. Business B (Competitor)
         $this->ownerB = User::create([

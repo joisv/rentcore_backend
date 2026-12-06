@@ -19,10 +19,12 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Storage;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class Phase3ScaleAndIdempotencyTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Business $business;
@@ -75,6 +77,8 @@ class Phase3ScaleAndIdempotencyTest extends TestCase
             'role' => 'staff',
             'is_active' => true,
         ]);
+
+        $this->openShiftFor($this->business, $this->branch, $this->staff);
 
         $this->cashMethod = PaymentMethod::create([
             'name' => 'Tunai Kasir',

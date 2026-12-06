@@ -362,9 +362,9 @@ class ProductController extends Controller
             }
 
             if ($request->hasFile('image') || $this->extractBase64ImagePayload($request) !== null) {
-                $productFields['image_path'] = $this->handleModelImageUpload($request, $product->image_path);
+                $productFields['image_path'] = $this->handleModelImageUpload($request, $product->image_path, $product->id);
             } elseif ($request->boolean('remove_image')) {
-                $this->deleteStoredModelImage($product->image_path);
+                $this->deleteStoredModelImage($product->image_path, $product->id);
                 $productFields['image_path'] = null;
             }
 
@@ -595,11 +595,11 @@ class ProductController extends Controller
      * Store uploaded model image (multipart file or base64 data URI) on public disk
      * under `models/{filename}` and delete previous image if replacing.
      */
-    protected function handleModelImageUpload(Request $request, ?string $previousPath = null): ?string
+    protected function handleModelImageUpload(Request $request, ?string $previousPath = null, ?int $modelId = null): ?string
     {
         if ($request->hasFile('image')) {
             $storedPath = $request->file('image')->store('models', 'public');
-            $this->deleteStoredModelImage($previousPath);
+            $this->deleteStoredModelImage($previousPath, $modelId);
             return $storedPath;
         }
 
@@ -631,7 +631,7 @@ class ProductController extends Controller
 
             $storedPath = 'models/' . Str::uuid()->toString() . '.' . $ext;
             Storage::disk('public')->put($storedPath, $decoded);
-            $this->deleteStoredModelImage($previousPath);
+            $this->deleteStoredModelImage($previousPath, $modelId);
 
             return $storedPath;
         }
@@ -640,9 +640,9 @@ class ProductController extends Controller
     }
 
     /**
-     * Remove an existing model image from public storage if present.
+     * Remove an existing model image strictly under models/ if no other model references it.
      */
-    protected function deleteStoredModelImage(?string $path): void
+    protected function deleteStoredModelImage(?string $path, ?int $ignoreModelId = null): void
     {
         if (empty($path)) {
             return;
@@ -651,7 +651,17 @@ class ProductController extends Controller
         if (str_starts_with($clean, 'storage/')) {
             $clean = substr($clean, strlen('storage/'));
         }
-        if ($clean !== '' && Storage::disk('public')->exists($clean)) {
+        if (!preg_match('/^models\/[A-Za-z0-9._-]+$/', $clean) || str_contains($clean, '..')) {
+            return;
+        }
+        $stillReferenced = AssetModel::withoutGlobalScopes()
+            ->where('image_path', $clean)
+            ->when($ignoreModelId !== null, fn ($q) => $q->where('id', '!=', $ignoreModelId))
+            ->exists();
+        if ($stillReferenced) {
+            return;
+        }
+        if (Storage::disk('public')->exists($clean)) {
             Storage::disk('public')->delete($clean);
         }
     }

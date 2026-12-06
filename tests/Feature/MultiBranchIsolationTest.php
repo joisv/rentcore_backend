@@ -615,6 +615,8 @@ class MultiBranchIsolationTest extends TestCase
         $this->assertContains('BK-PST-CONSOL', $bookingCodes);
         $this->assertNotContains('BK-CBB-CONSOL', $bookingCodes);
 
+        $this->shiftPusat->update(['status' => 'closed', 'closed_at' => Carbon::now()]);
+
         $closingRes = $this->withHeaders($this->headersFor($this->staffPusat, $this->bizA->id))
             ->getJson('/api/v1/cashier/closing-summary');
         $closingRes->assertOk()
@@ -788,8 +790,33 @@ class MultiBranchIsolationTest extends TestCase
         ]);
     }
 
-    public function test_owner_consolidated_mode_actions_update_and_verify_branch_b_without_touching_cabang_pusat(): void
+    public function test_branch_admin_cannot_change_business_wide_policy(): void
     {
+        $headers = $this->headersFor($this->adminPusat, $this->bizA->id, $this->branchPusat->id);
+
+        $this->withHeaders($headers)
+            ->putJson("/api/v1/businesses/{$this->bizA->id}/rental-rules", [
+                'addons_enabled' => false,
+            ])
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'BRANCH_ACCESS_DENIED');
+
+        $this->withHeaders($headers)
+            ->putJson("/api/v1/businesses/{$this->bizA->id}", [
+                'allow_cashier_late_fee_waiver' => false,
+            ])
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'BRANCH_ACCESS_DENIED');
+
+        $this->withHeaders($headers)
+            ->putJson("/api/v1/businesses/{$this->bizA->id}/collateral-settings", [
+                'enable_collateral' => true,
+            ])
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'BRANCH_ACCESS_DENIED');
+    }
+
+    public function test_owner_consolidated_mode_actions_update_and_verify_branch_b_without_touching_cabang_pusat(): void    {
         // 1. Owner in Consolidated mode (no X-Branch-Id) disables GoPay for Branch B via explicit branch_id
         $paySettingsRes = $this->withHeaders($this->headersFor($this->ownerA, $this->bizA->id))
             ->putJson('/api/v1/payment-settings', [
@@ -813,6 +840,7 @@ class MultiBranchIsolationTest extends TestCase
         $this->withHeaders($this->headersFor($this->ownerA, $this->bizA->id))
             ->putJson("/api/v1/businesses/{$this->bizA->id}/members/{$this->memberSupervisorB->id}/pin", [
                 'pin' => '004455',
+                'current_pin' => '009988',
                 'branch_id' => $this->branchB->id,
             ])
             ->assertOk();

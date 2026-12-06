@@ -416,18 +416,20 @@ class NotificationService
      */
     public function markResignationNotificationDecided(StaffResignationRequest $resignation): void
     {
+        $resignationId = (int) $resignation->id;
+
         $notifications = TenantNotification::withoutGlobalScopes()
             ->where('business_id', $resignation->business_id)
             ->whereIn('type', ['staff.resignation_submitted', 'resignation_request', 'resign_requested'])
+            ->where(function ($q) use ($resignationId) {
+                $q->where('dedup_key', "resignation.submitted:{$resignationId}")
+                  ->orWhereJsonContains('action_payload->resignation_request_id', $resignationId)
+                  ->orWhereJsonContains('action_payload->resignation_id', $resignationId);
+            })
             ->get();
 
         foreach ($notifications as $notification) {
             $payload = is_array($notification->action_payload) ? $notification->action_payload : [];
-            $targetId = $payload['resignation_request_id'] ?? $payload['resignation_id'] ?? null;
-            if ((int)$targetId !== (int)$resignation->id) {
-                continue;
-            }
-
             $payload['status'] = $resignation->status;
             $payload['decision_notes'] = $resignation->decision_notes;
             $payload['rejection_reason'] = $resignation->decision_notes;
@@ -629,9 +631,10 @@ class NotificationService
         $modelName = $booking->assetModel?->name
             ?? $booking->active_asset?->model?->name
             ?? 'Unit Sewa';
+        $tz = $business->timezone ?: 'Asia/Jakarta';
         $graceAt = $booking->grace_expires_at ? Carbon::parse($booking->grace_expires_at) : Carbon::now();
         $minsLeft = max(1, (int) Carbon::now()->diffInMinutes($graceAt, false));
-        $graceTimeLabel = $graceAt->format('H:i');
+        $graceTimeLabel = $graceAt->copy()->setTimezone($tz)->format('H:i');
 
         $title = "Batas Ambil Segera Habis ({$booking->booking_code})";
         $body = "Booking {$booking->booking_code} oleh {$customerName} ({$modelName}) belum diambil. Masa tenggang berakhir dalam {$minsLeft} menit ({$graceTimeLabel}).";

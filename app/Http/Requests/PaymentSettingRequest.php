@@ -178,7 +178,7 @@ class PaymentSettingRequest extends FormRequest
             'is_bank_transfer_enabled' => 'sometimes|nullable|boolean',
             'transfer_enabled' => 'sometimes|nullable|boolean',
             'remove_qris_image' => 'sometimes|nullable|boolean',
-            'qris_image' => 'sometimes|nullable|file|mimes:jpeg,png,jpg|max:2048',
+            'qris_image' => 'sometimes|nullable|file|mimes:jpeg,jpg,png,webp|max:5120',
             'qris_image_base64' => 'sometimes|nullable|string',
             'qris_raw_payload' => 'sometimes|nullable|string',
         ];

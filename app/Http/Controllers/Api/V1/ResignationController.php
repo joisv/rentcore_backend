@@ -319,10 +319,11 @@ class ResignationController extends Controller
             ]);
         }
 
-        // Operational Guardrail 2: In-transit inventory transfers
+        // Operational Guardrail 2: In-transit inventory transfers (sender or designated recipient)
         $hasInTransitTransfer = InventoryTransfer::where('business_id', $businessId)
             ->where(function ($q) use ($resignation) {
                 $q->where('sent_by', $resignation->user_id)
+                  ->orWhere('recipient_id', $resignation->user_id)
                   ->orWhere('received_by', $resignation->user_id);
             })
             ->whereIn('status', ['pending', 'in_transit'])
@@ -349,6 +350,25 @@ class ResignationController extends Controller
                     'shift' => [
                         'Staf masih memiliki shift kasir yang sedang aktif. ' .
                         'Tutup dan rekonsiliasi shift kasir terlebih dahulu sebelum menyetujui pengunduran diri.'
+                    ],
+                ]);
+            }
+
+            $stillInTransitTransfer = InventoryTransfer::where('business_id', $businessId)
+                ->where(function ($q) use ($resignation) {
+                    $q->where('sent_by', $resignation->user_id)
+                      ->orWhere('recipient_id', $resignation->user_id)
+                      ->orWhere('received_by', $resignation->user_id);
+                })
+                ->whereIn('status', ['pending', 'in_transit'])
+                ->lockForUpdate()
+                ->exists();
+
+            if ($stillInTransitTransfer) {
+                throw ValidationException::withMessages([
+                    'transfer' => [
+                        'Staf masih terlibat dalam mutasi unit berstatus pending atau in-transit. ' .
+                        'Selesaikan penerimaan atau batalkan mutasi unit terlebih dahulu sebelum menyetujui pengunduran diri.'
                     ],
                 ]);
             }

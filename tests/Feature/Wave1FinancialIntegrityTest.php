@@ -118,6 +118,7 @@ class Wave1FinancialIntegrityTest extends TestCase
             'business_id' => $this->businessA->id,
             'user_id' => $this->ownerA->id,
             'role' => 'owner',
+            'manager_override_pin' => Hash::make('111111'),
             'is_active' => true,
         ]);
 
@@ -135,6 +136,7 @@ class Wave1FinancialIntegrityTest extends TestCase
             'user_id' => $this->adminA1->id,
             'affiliate_id' => $this->branchA1->id,
             'role' => 'admin',
+            'manager_override_pin' => Hash::make('333333'),
             'is_active' => true,
         ]);
 
@@ -152,6 +154,7 @@ class Wave1FinancialIntegrityTest extends TestCase
             'user_id' => $this->adminB1->id,
             'affiliate_id' => $this->branchB1->id,
             'role' => 'admin',
+            'manager_override_pin' => Hash::make('444444'),
             'is_active' => true,
         ]);
 
@@ -170,6 +173,7 @@ class Wave1FinancialIntegrityTest extends TestCase
             'user_id' => $this->staffA1->id,
             'affiliate_id' => $this->branchA1->id,
             'role' => 'staff',
+            'manager_override_pin' => Hash::make('555555'),
             'is_active' => true,
         ]);
 

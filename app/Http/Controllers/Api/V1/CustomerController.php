@@ -10,6 +10,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class CustomerController extends Controller
 {
@@ -142,8 +143,10 @@ class CustomerController extends Controller
         // Handle identity document if provided
         if ($request->filled('identity_number')) {
             $filePath = null;
-            if ($request->filled('identity_photo')) {
-                $filePath = $this->saveIdentityPhoto($request->input('identity_photo'), $customer->id);
+            if ($request->hasFile('identity_photo')) {
+                $filePath = $this->storeIdentityUploadedFile($request->file('identity_photo'), $customer->id, 'identity_photo');
+            } elseif ($request->filled('identity_photo')) {
+                $filePath = $this->saveIdentityPhoto((string) $request->input('identity_photo'), $customer->id, 'identity_photo');
             }
 
             CustomerIdentity::updateOrCreate(
@@ -178,17 +181,14 @@ class CustomerController extends Controller
         $request->validate([
             'identity_type' => 'nullable|in:KTP,SIM,KK,PASSPORT,KARTU_PELAJAR',
             'identity_number' => 'nullable|string|max:100',
-            'photo' => 'required', // File upload or base64 string
+            'photo' => $request->hasFile('photo')
+                ? 'required|file|mimes:jpeg,jpg,png,webp|max:5120'
+                : 'required|string',
         ]);
 
-        $filePath = null;
-        if ($request->hasFile('photo')) {
-            $file = $request->file('photo');
-            $filename = 'id_' . $customer->id . '_' . time() . '.' . $file->getClientOriginalExtension();
-            $filePath = $file->storeAs('customer_identities', $filename, 'local');
-        } else {
-            $filePath = $this->saveIdentityPhoto($request->input('photo'), $customer->id);
-        }
+        $filePath = $request->hasFile('photo')
+            ? $this->storeIdentityUploadedFile($request->file('photo'), $customer->id, 'photo')
+            : $this->saveIdentityPhoto((string) $request->input('photo'), $customer->id, 'photo');
 
         $identityType = $request->input('identity_type', 'KTP');
         $identityNumber = $request->input('identity_number') ?? ('DOC-' . time());
@@ -233,37 +233,51 @@ class CustomerController extends Controller
         $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
         $isOwnerOrAdmin = $member ? ($member->isOwner() || $member->isAdmin()) : ($user && ($user->isSuperAdmin() || $user->isPlatformAdmin()));
 
-        if (!$isOwnerOrAdmin) {
-            $reason = $request->input('blacklist_reason');
-            $hasValidReason = !empty($reason) && strlen(trim($reason)) >= 5;
-            $managerPin = $request->input('manager_pin');
-
-            if (!$hasValidReason && empty($managerPin)) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Pencatatan daftar hitam oleh staf wajib menyertakan alasan keterangan yang jelas (minimal 5 karakter) atau otorisasi PIN Manager.',
-                    'code' => 'BLACKLIST_REASON_REQUIRED',
-                ], 422);
-            }
-
-            if (!empty($managerPin)) {
-                $branchId = $tenantContext->getBranchId() ?? $user->affiliate_id;
-                \App\Services\ManagerPinVerificationService::verify(
-                    $user,
-                    (string) $managerPin,
-                    $businessId ? (int) $businessId : null,
-                    $branchId ? (int) $branchId : null,
-                    'PIN Manager tidak valid.',
-                    $request->ip(),
-                    'CustomerBlacklist'
-                );
-            }
-        }
-
         $request->validate([
             'is_blacklisted' => 'required|boolean',
             'blacklist_reason' => 'nullable|string',
         ]);
+
+        if (!$isOwnerOrAdmin) {
+            $isBlacklisting = $request->boolean('is_blacklisted');
+            $managerPin = $request->input('manager_pin');
+            $branchId = $tenantContext->getBranchId() ?? $user->affiliate_id;
+
+            if (!$isBlacklisting) {
+                \App\Services\ManagerPinVerificationService::verify(
+                    $user,
+                    $managerPin !== null ? (string) $managerPin : null,
+                    $businessId ? (int) $businessId : null,
+                    $branchId ? (int) $branchId : null,
+                    'Pemulihan pelanggan dari daftar hitam memerlukan otorisasi PIN Manager.',
+                    $request->ip(),
+                    'CustomerBlacklist'
+                );
+            } else {
+                $reason = $request->input('blacklist_reason');
+                $hasValidReason = !empty($reason) && strlen(trim($reason)) >= 5;
+
+                if (!$hasValidReason && empty($managerPin)) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Pencatatan daftar hitam oleh staf wajib menyertakan alasan keterangan yang jelas (minimal 5 karakter) atau otorisasi PIN Manager.',
+                        'code' => 'BLACKLIST_REASON_REQUIRED',
+                    ], 422);
+                }
+
+                if (!empty($managerPin)) {
+                    \App\Services\ManagerPinVerificationService::verify(
+                        $user,
+                        (string) $managerPin,
+                        $businessId ? (int) $businessId : null,
+                        $branchId ? (int) $branchId : null,
+                        'PIN Manager tidak valid.',
+                        $request->ip(),
+                        'CustomerBlacklist'
+                    );
+                }
+            }
+        }
 
         $before = [
             'is_blacklisted' => $customer->is_blacklisted,
@@ -295,27 +309,82 @@ class CustomerController extends Controller
     }
 
     /**
-     * Helper to decode and save base64 image data.
+     * Validate an uploaded identity file and store it on the private local disk.
      */
-    protected function saveIdentityPhoto(string $data, int $customerId): string
+    protected function storeIdentityUploadedFile(\Illuminate\Http\UploadedFile $file, int $customerId, string $field = 'photo'): string
     {
-        // Strip data:image/...;base64, prefix if present
-        if (preg_match('/^data:image\/(\w+);base64,/', $data, $type)) {
-            $data = substr($data, strpos($data, ',') + 1);
-            $extension = strtolower($type[1]);
-        } else {
-            $extension = 'jpg';
+        $bytes = file_get_contents($file->getRealPath());
+        return $this->storeValidatedIdentityImage(
+            $bytes === false ? '' : $bytes,
+            $customerId,
+            $field,
+            $file->getClientOriginalExtension()
+        );
+    }
+
+    /**
+     * Decode, verify, and store a base64 identity image on the private local disk.
+     */
+    protected function saveIdentityPhoto(string $data, int $customerId, string $field = 'photo'): string
+    {
+        $trimmed = trim($data);
+        $declaredExt = null;
+
+        if (str_starts_with(strtolower($trimmed), 'data:')) {
+            if (!preg_match('/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/is', $trimmed, $type)) {
+                throw ValidationException::withMessages([
+                    $field => ['Format gambar tidak diizinkan. Gunakan JPG, PNG, atau WEBP.'],
+                ]);
+            }
+            $declaredExt = strtolower($type[1]);
+            $trimmed = $type[2];
         }
 
-        $decoded = base64_decode($data);
+        $decoded = base64_decode(preg_replace('/\s+/', '', $trimmed), true);
         if ($decoded === false) {
-            $decoded = $data; // Fallback plain content if simulation
+            throw ValidationException::withMessages([
+                $field => ['Data gambar base64 tidak valid.'],
+            ]);
+        }
+
+        return $this->storeValidatedIdentityImage($decoded, $customerId, $field, $declaredExt);
+    }
+
+    /**
+     * Verify real binary image bytes (JPG/PNG/WEBP, max 5MB) and store on private local disk.
+     */
+    protected function storeValidatedIdentityImage(string $bytes, int $customerId, string $field, ?string $declaredExt = null): string
+    {
+        if ($declaredExt !== null && $declaredExt !== '' && !in_array(strtolower($declaredExt), ['jpg', 'jpeg', 'png', 'webp'], true)) {
+            throw ValidationException::withMessages([
+                $field => ['Format gambar tidak diizinkan. Gunakan JPG, PNG, atau WEBP.'],
+            ]);
+        }
+
+        if ($bytes === '' || strlen($bytes) > 5 * 1024 * 1024) {
+            throw ValidationException::withMessages([
+                $field => ['Ukuran gambar tidak valid atau melebihi batas maksimal 5MB.'],
+            ]);
+        }
+
+        $info = @getimagesizefromstring($bytes);
+        $extension = match ($info[2] ?? null) {
+            IMAGETYPE_JPEG => 'jpg',
+            IMAGETYPE_PNG => 'png',
+            IMAGETYPE_WEBP => 'webp',
+            default => null,
+        };
+
+        if ($extension === null) {
+            throw ValidationException::withMessages([
+                $field => ['File bukan gambar yang valid (JPG, PNG, atau WEBP).'],
+            ]);
         }
 
         $filename = 'id_' . $customerId . '_' . time() . '_' . Str::random(6) . '.' . $extension;
         $path = 'customer_identities/' . $filename;
 
-        Storage::disk('local')->put($path, $decoded);
+        Storage::disk('local')->put($path, $bytes);
 
         return $path;
     }
@@ -347,6 +416,27 @@ class CustomerController extends Controller
             ], 404);
         }
 
-        return Storage::disk($disk)->response($identity->file_path);
+        $fullPath = Storage::disk($disk)->path($identity->file_path);
+        $info = @getimagesize($fullPath);
+        $mime = match ($info[2] ?? null) {
+            IMAGETYPE_JPEG => 'image/jpeg',
+            IMAGETYPE_PNG => 'image/png',
+            IMAGETYPE_WEBP => 'image/webp',
+            default => null,
+        };
+
+        if ($mime === null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'File dokumen bukan gambar yang valid.',
+            ], 422);
+        }
+
+        return response()->file($fullPath, [
+            'Content-Type' => $mime,
+            'Content-Disposition' => 'inline',
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'no-cache, private, must-revalidate',
+        ]);
     }
 }

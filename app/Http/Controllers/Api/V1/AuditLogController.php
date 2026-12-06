@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
+use App\Services\TimezoneService;
 use App\Tenancy\TenantContext;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -65,15 +66,20 @@ class AuditLogController extends Controller
             $query->where('user_id', $request->get('user_id'));
         }
 
-        // Date range filter
+        // Date range filter (business-local day boundaries)
         if ($request->filled('start_date') && $request->filled('end_date')) {
-            $start = Carbon::parse($request->get('start_date'))->startOfDay();
-            $end = Carbon::parse($request->get('end_date'))->endOfDay();
-            $query->whereBetween('created_at', [$start, $end]);
+            $timezone = $businessId ? (\App\Models\Business::find($businessId)?->timezone ?? 'Asia/Jakarta') : 'Asia/Jakarta';
+            $bounds = TimezoneService::resolveQueryBounds(
+                $request->get('start_date'),
+                $request->get('end_date'),
+                null,
+                $timezone
+            );
+            $query->whereBetween('created_at', [$bounds['start_utc'], $bounds['end_utc']]);
         } elseif ($request->filled('date')) {
-            $start = Carbon::parse($request->get('date'))->startOfDay();
-            $end = Carbon::parse($request->get('date'))->endOfDay();
-            $query->whereBetween('created_at', [$start, $end]);
+            $timezone = $businessId ? (\App\Models\Business::find($businessId)?->timezone ?? 'Asia/Jakarta') : 'Asia/Jakarta';
+            $bounds = TimezoneService::resolveQueryBounds(null, null, $request->get('date'), $timezone);
+            $query->whereBetween('created_at', [$bounds['start_utc'], $bounds['end_utc']]);
         }
 
         // Free text search across action, entity_id, or IP

@@ -262,7 +262,7 @@ class BulkInventoryImportTest extends TestCase
             ->assertJsonPath('code', 'OWNER_ONLY_UNIT_REGISTRATION');
         $this->assertEquals(0, Asset::withoutGlobalScopes()->count());
 
-        // 2. require_owner_approval marks units pending_approval and dispatches a single summary notification
+        // 2. require_owner_approval marks staff units of existing catalog models as pending_approval and dispatches one summary notification
         $this->business->update(['branch_unit_registration_policy' => 'require_owner_approval']);
 
         $pendingResp = $this->withHeaders([
@@ -271,14 +271,14 @@ class BulkInventoryImportTest extends TestCase
             'X-Branch-Id' => (string) $this->branch->id,
         ])->postJson('/api/v1/inventory/bulk-import', [
             'items' => [
-                ['model_name' => 'Canon EOS R6', 'daily_rate' => 350000, 'unit_code' => 'R6-01'],
-                ['model_name' => 'Canon EOS R6', 'daily_rate' => 350000, 'unit_code' => 'R6-02'],
-                ['model_name' => 'DJI RS3 Mini', 'daily_rate' => 150000, 'unit_code' => 'RS3-01'],
+                ['model_name' => 'iPhone 13 128GB', 'daily_rate' => 250000, 'unit_code' => 'IP13-P01'],
+                ['model_name' => 'iPhone 13 128GB', 'daily_rate' => 250000, 'unit_code' => 'IP13-P02'],
+                ['model_name' => 'iPhone 13 128GB', 'daily_rate' => 250000, 'unit_code' => 'IP13-P03'],
             ],
         ]);
 
         $pendingResp->assertStatus(201)
-            ->assertJsonPath('created_models_count', 2)
+            ->assertJsonPath('created_models_count', 0)
             ->assertJsonPath('created_units_count', 3)
             ->assertJsonPath('status', 'pending_approval');
 
@@ -402,6 +402,8 @@ class BulkInventoryImportTest extends TestCase
     public function test_bulk_import_persists_multi_duration_tiers_and_image_url(): void
     {
         $ownerToken = $this->owner->createToken('owner')->plainTextToken;
+        // image_url may only reference an existing models/* image already owned by this business
+        $this->existingModel->update(['image_path' => 'models/ps4-catalog.jpg']);
 
         $resp = $this->withHeaders([
             'Authorization' => "Bearer {$ownerToken}",

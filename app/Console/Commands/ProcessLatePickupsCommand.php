@@ -7,6 +7,8 @@ use App\Services\BookingService;
 use App\Services\NotificationService;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class ProcessLatePickupsCommand extends Command
 {
@@ -49,78 +51,133 @@ class ProcessLatePickupsCommand extends Command
             ->whereNotNull('end_at')
             ->chunkById(100, function ($bookings) use ($now, &$expiredCount, &$autoNoShowCount, &$latePickupCount) {
                 foreach ($bookings as $booking) {
-                    $startAt = Carbon::parse($booking->start_at);
-                    $endAt = Carbon::parse($booking->end_at);
+                    try {
+                        $notificationAction = null;
 
-                    // 1. Past full scheduled window (now() >= end_at) -> expire and release stock
-                    if ($now->gte($endAt)) {
-                        $this->bookingService->expireUncollectedBooking(
+                        DB::transaction(function () use (
                             $booking,
-                            'Otomatis kedaluwarsa karena melewati batas akhir jadwal sewa.'
-                        );
-                        $expiredCount++;
-                        continue;
-                    }
+                            $now,
+                            &$expiredCount,
+                            &$autoNoShowCount,
+                            &$latePickupCount,
+                            &$notificationAction
+                        ) {
+                            $locked = Booking::withoutGlobalScopes()
+                                ->with(['business', 'affiliate', 'customer', 'assetModel', 'items.asset.model', 'payments'])
+                                ->lockForUpdate()
+                                ->find($booking->id);
 
-                    $policy = $booking->business
-                        ? $booking->business->getLatePickupPolicy()
-                        : [
-                            'booking_grace_period_minutes' => 60,
-                            'auto_expire_unpaid_booking' => true,
-                            'auto_expire_paid_booking' => false,
-                        ];
+                            // Skip if a concurrent check-in/cancel/return already transitioned this booking
+                            if (!$locked || !in_array($locked->status, ['booked', 'reserved', 'confirmed', 'late_pickup'], true)) {
+                                return;
+                            }
 
-                    $graceMinutes = max(1, (int) ($policy['booking_grace_period_minutes'] ?? 60));
-                    $defaultDeadline = $startAt->copy()->addMinutes($graceMinutes);
-                    $extendedDeadline = $booking->grace_extended_until
-                        ? Carbon::parse($booking->grace_extended_until)
-                        : ($booking->grace_expires_at ? Carbon::parse($booking->grace_expires_at) : null);
+                            $startAt = Carbon::parse($locked->start_at);
+                            $endAt = Carbon::parse($locked->end_at);
 
-                    $effectiveDeadline = ($extendedDeadline && $extendedDeadline->gt($defaultDeadline))
-                        ? $extendedDeadline
-                        : $defaultDeadline;
+                            // 1. Past full scheduled window (now() >= end_at) -> expire and release stock
+                            if ($now->gte($endAt)) {
+                                $this->bookingService->expireUncollectedBooking(
+                                    $locked,
+                                    'Otomatis kedaluwarsa karena melewati batas akhir jadwal sewa.'
+                                );
+                                $expiredCount++;
+                                return;
+                            }
 
-                    // Still within grace period
-                    if ($now->lte($effectiveDeadline)) {
-                        continue;
-                    }
+                            $policy = $locked->business
+                                ? $locked->business->getLatePickupPolicy()
+                                : [
+                                    'booking_grace_period_minutes' => 60,
+                                    'auto_expire_unpaid_booking' => true,
+                                    'auto_expire_paid_booking' => false,
+                                ];
 
-                    // 2. Past grace deadline and before end_at
-                    $paidAmount = (float) $booking->paid_amount;
+                            $graceMinutes = max(1, (int) ($policy['booking_grace_period_minutes'] ?? 60));
+                            $defaultDeadline = $startAt->copy()->addMinutes($graceMinutes);
+                            $extendedDeadline = $locked->grace_extended_until
+                                ? Carbon::parse($locked->grace_extended_until)
+                                : ($locked->grace_expires_at ? Carbon::parse($locked->grace_expires_at) : null);
 
-                    if ($paidAmount <= 0 && ($policy['auto_expire_unpaid_booking'] ?? true)) {
-                        $updated = $this->bookingService->markNoShow(
-                            $booking,
-                            null,
-                            'Otomatis ditandai No-Show karena booking belum dibayar melewati batas waktu pengambilan.',
-                            true
-                        );
-                        $this->notificationService->notifyBookingAutoNoShow($updated);
-                        $autoNoShowCount++;
-                        continue;
-                    }
+                            $effectiveDeadline = ($extendedDeadline && $extendedDeadline->gt($defaultDeadline))
+                                ? $extendedDeadline
+                                : $defaultDeadline;
 
-                    if ($paidAmount > 0 && ($policy['auto_expire_paid_booking'] ?? false)) {
-                        $updated = $this->bookingService->markNoShow(
-                            $booking,
-                            null,
-                            'Otomatis ditandai No-Show karena melewati batas waktu pengambilan.',
-                            true
-                        );
-                        $this->notificationService->notifyBookingAutoNoShow($updated);
-                        $autoNoShowCount++;
-                        continue;
-                    }
+                            // Still within grace period
+                            if ($now->lte($effectiveDeadline)) {
+                                return;
+                            }
 
-                    // Retain capacity under late_pickup status & dispatch idempotent branch notification once
-                    if ($booking->status !== 'late_pickup' || !$booking->is_late_pickup) {
-                        $booking->update([
-                            'status' => 'late_pickup',
-                            'is_late_pickup' => true,
-                            'is_overdue_pickup' => true,
+                            // Respect branch manual no-show preference (booking_auto_noshow = false)
+                            $branchAutoNoShow = $locked->affiliate
+                                ? ($locked->affiliate->booking_auto_noshow !== null ? (bool) $locked->affiliate->booking_auto_noshow : true)
+                                : true;
+
+                            if (!$branchAutoNoShow) {
+                                if (!$locked->is_overdue_pickup) {
+                                    $locked->update(['is_overdue_pickup' => true]);
+                                }
+                                return;
+                            }
+
+                            // 2. Past grace deadline and before end_at
+                            $paidAmount = (float) $locked->paid_amount;
+
+                            if ($paidAmount <= 0 && ($policy['auto_expire_unpaid_booking'] ?? true)) {
+                                $updated = $this->bookingService->markNoShow(
+                                    $locked,
+                                    null,
+                                    'Otomatis ditandai No-Show karena booking belum dibayar melewati batas waktu pengambilan.',
+                                    true
+                                );
+                                $notificationAction = ['type' => 'auto_noshow', 'booking' => $updated];
+                                $autoNoShowCount++;
+                                return;
+                            }
+
+                            if ($paidAmount > 0 && ($policy['auto_expire_paid_booking'] ?? false)) {
+                                $updated = $this->bookingService->markNoShow(
+                                    $locked,
+                                    null,
+                                    'Otomatis ditandai No-Show karena melewati batas waktu pengambilan.',
+                                    true
+                                );
+                                $notificationAction = ['type' => 'auto_noshow', 'booking' => $updated];
+                                $autoNoShowCount++;
+                                return;
+                            }
+
+                            // Retain capacity under late_pickup status & dispatch idempotent branch notification once
+                            if ($locked->status !== 'late_pickup' || !$locked->is_late_pickup) {
+                                $locked->update([
+                                    'status' => 'late_pickup',
+                                    'is_late_pickup' => true,
+                                    'is_overdue_pickup' => true,
+                                ]);
+                                $notificationAction = [
+                                    'type' => 'late_pickup',
+                                    'booking' => $locked->fresh(['customer', 'affiliate', 'business']),
+                                    'deadline' => $effectiveDeadline,
+                                ];
+                                $latePickupCount++;
+                            }
+                        });
+
+                        if ($notificationAction !== null) {
+                            if ($notificationAction['type'] === 'auto_noshow') {
+                                $this->notificationService->notifyBookingAutoNoShow($notificationAction['booking']);
+                            } elseif ($notificationAction['type'] === 'late_pickup') {
+                                $this->notificationService->notifyBookingLatePickup(
+                                    $notificationAction['booking'],
+                                    $notificationAction['deadline']
+                                );
+                            }
+                        }
+                    } catch (\Throwable $e) {
+                        Log::warning('ProcessLatePickupsCommand skipped booking after error', [
+                            'booking_id' => $booking->id,
+                            'error' => $e->getMessage(),
                         ]);
-                        $this->notificationService->notifyBookingLatePickup($booking->fresh(['customer', 'affiliate', 'business']), $effectiveDeadline);
-                        $latePickupCount++;
                     }
                 }
             });

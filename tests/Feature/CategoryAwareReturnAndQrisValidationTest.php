@@ -33,6 +33,7 @@ class CategoryAwareReturnAndQrisValidationTest extends TestCase
         parent::setUp();
 
         Storage::fake('public');
+        Storage::fake('local');
 
         $this->owner = User::create([
             'name' => 'Store Owner',
@@ -359,7 +360,7 @@ class CategoryAwareReturnAndQrisValidationTest extends TestCase
         $this->assertNotEmpty($config['qris_raw_payload']);
         $this->assertStringStartsWith('000201', $config['qris_raw_payload']);
         $this->assertTrue($config['is_dynamic_qris_enabled']);
-        $this->assertStringContainsString('storage/qris/', $config['qris_image_url']);
+        $this->assertStringContainsString('/api/v1/payment-settings/qris-image', $config['qris_image_url']);
 
         // 2. Cashier paymentMethods returns active branch qris_image_url and qris_raw_payload
         $staffToken = $this->staff->createToken('Staff')->plainTextToken;
@@ -374,7 +375,7 @@ class CategoryAwareReturnAndQrisValidationTest extends TestCase
         $this->assertNotEmpty($qrisMethod['qris_image_url']);
         $this->assertEquals($config['qris_raw_payload'], $qrisMethod['qris_raw_payload']);
         $this->assertTrue($qrisMethod['is_dynamic_qris_enabled']);
-        $this->assertStringContainsString('storage/qris/', $qrisMethod['qris_image_url']);
+        $this->assertStringContainsString('/api/v1/payment-settings/qris-image', $qrisMethod['qris_image_url']);
 
         // 3. Static image endpoint requires authentication and returns 200 for authorized tenant member
         $this->flushHeaders();
@@ -419,7 +420,7 @@ class CategoryAwareReturnAndQrisValidationTest extends TestCase
         $this->assertFalse($config['bank_transfer_enabled']);
         $this->assertNotEmpty($config['qris_image_url']);
         $this->assertNotEmpty($config['qris_raw_payload']);
-        $this->assertStringContainsString('storage/qris/', $config['qris_image_url']);
+        $this->assertStringContainsString('/api/v1/payment-settings/qris-image', $config['qris_image_url']);
     }
 
     public function test_static_qris_image_upload_succeeds_with_partial_payload_omitting_wallet(): void

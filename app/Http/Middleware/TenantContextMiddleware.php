@@ -89,7 +89,14 @@ class TenantContextMiddleware
             ->where('is_active', true)
             ->first();
 
-        $legacyAffiliateMatches = $user->affiliate_id 
+        $hasInactiveMembership = !$member && BusinessMember::where('business_id', $businessId)
+            ->where('user_id', $user->id)
+            ->where('is_active', false)
+            ->exists();
+
+        // Never fall back to legacy users.affiliate_id if the user has a deactivated membership for this business
+        $legacyAffiliateMatches = !$hasInactiveMembership
+            && $user->affiliate_id
             && Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
                 ->where('id', $user->affiliate_id)
                 ->where('business_id', $businessId)

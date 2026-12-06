@@ -2,7 +2,6 @@
 
 namespace App\Models;
 
-use App\Scopes\FranchiseTenantScope;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -117,37 +116,75 @@ class Booking extends Model
         return $typeName !== '' ? $typeName : 'Brankas Cabang';
     }
 
-    public function getActiveItemAttribute(): ?BookingItem
+    protected bool $activeItemResolved = false;
+
+    protected ?BookingItem $resolvedActiveItem = null;
+
+    public function setRelation($relation, $value)
     {
-        if ($this->relationLoaded('items')) {
-            // Priority 1: Active primary item
-            $primaryActive = $this->items->first(fn ($item) => 
-                ($item->item_type === 'primary' || $item->item_type === null) && 
-                ($item->status === 'active' || $item->status === null)
-            );
-            if ($primaryActive) return $primaryActive;
-
-            // Priority 2: Any primary item
-            $primary = $this->items->first(fn ($item) => 
-                $item->item_type === 'primary' || $item->item_type === null
-            );
-            if ($primary) return $primary;
-
-            // Priority 3: Fallback to first active item or first item
-            return $this->items->first(fn ($item) => $item->status === 'active' || $item->status === null)
-                ?? $this->items->first();
+        if ($relation === 'items') {
+            $this->activeItemResolved = false;
+            $this->resolvedActiveItem = null;
         }
 
-        return $this->activePrimaryItems()->with('asset.model.category')->first()
-            ?? $this->primaryItems()->with('asset.model.category')->first()
-            ?? $this->activeItems()->with('asset.model.category')->first()
-            ?? $this->items()->with('asset.model.category')->first();
+        return parent::setRelation($relation, $value);
+    }
+
+    public function setRelations(array $relations)
+    {
+        $this->activeItemResolved = false;
+        $this->resolvedActiveItem = null;
+
+        return parent::setRelations($relations);
+    }
+
+    public function unsetRelation($relation)
+    {
+        if ($relation === 'items') {
+            $this->activeItemResolved = false;
+            $this->resolvedActiveItem = null;
+        }
+
+        return parent::unsetRelation($relation);
+    }
+
+    public function getActiveItemAttribute(): ?BookingItem
+    {
+        if ($this->activeItemResolved) {
+            return $this->resolvedActiveItem;
+        }
+
+        if ($this->relationLoaded('items')) {
+            // Priority 1: Active primary item -> Priority 2: Any primary -> Priority 3: First active/any item
+            $resolved = $this->items->first(fn ($item) =>
+                ($item->item_type === 'primary' || $item->item_type === null) &&
+                ($item->status === 'active' || $item->status === null)
+            )
+                ?? $this->items->first(fn ($item) =>
+                    $item->item_type === 'primary' || $item->item_type === null
+                )
+                ?? $this->items->first(fn ($item) =>
+                    $item->status === 'active' || $item->status === null
+                )
+                ?? $this->items->first();
+        } else {
+            $resolved = $this->activePrimaryItems()->with('asset.model.category')->first()
+                ?? $this->primaryItems()->with('asset.model.category')->first()
+                ?? $this->activeItems()->with('asset.model.category')->first()
+                ?? $this->items()->with('asset.model.category')->first();
+        }
+
+        $this->activeItemResolved = true;
+        $this->resolvedActiveItem = $resolved;
+
+        return $resolved;
     }
 
     public function getActiveAssetAttribute(): ?Asset
     {
-        if ($this->active_item?->asset) {
-            return $this->active_item->asset;
+        $activeItem = $this->active_item;
+        if ($activeItem?->asset) {
+            return $activeItem->asset;
         }
         if ($this->asset_unit_id && $this->relationLoaded('assetUnit')) {
             return $this->assetUnit;
@@ -344,11 +381,10 @@ class Booking extends Model
     }
 
     /**
-     * Authoritatively recalculate `remaining_balance` and `payment_status`
-     * strictly within the valid enum `['unpaid', 'partial', 'paid']` using
-     * completed non-penalty payment transactions (`SUM(inflow) - SUM(outflow)`).
+     * Authoritative net paid amount for this booking: completed inflows
+     * (including deposit) minus completed non-void refund outflows.
      */
-    public function recalculateFinancials(bool $save = true): self
+    public function netPaidAmount(bool $subtractDepositRefund = true): float
     {
         $inflowPaid = (float) $this->payments()
             ->whereIn('type', ['dp', 'settlement', 'extension', 'exchange', 'deposit'])
@@ -361,19 +397,34 @@ class Booking extends Model
             ->sum('amount');
 
         $outflowRefund = (float) $this->payments()
-            ->where(function ($q) {
-                $q->where('type', 'refund')
-                    ->orWhere(function ($oq) {
-                        $oq->where('direction', 'outflow')
-                           ->where('type', '!=', 'deposit_refund');
-                    });
+            ->where(function ($q) use ($subtractDepositRefund) {
+                $q->where('type', 'refund');
+                if ($subtractDepositRefund) {
+                    $q->orWhere('type', 'deposit_refund');
+                }
+                $q->orWhere(function ($oq) use ($subtractDepositRefund) {
+                    $oq->where('direction', 'outflow');
+                    if (!$subtractDepositRefund) {
+                        $oq->where('type', '!=', 'deposit_refund');
+                    }
+                });
             })
             ->where(function ($q) {
                 $q->whereNull('status')->orWhere('status', 'completed');
             })
             ->sum('amount');
 
-        $netPaid = max(0.0, round($inflowPaid - $outflowRefund, 2));
+        return max(0.0, round($inflowPaid - $outflowRefund, 2));
+    }
+
+    /**
+     * Authoritatively recalculate `remaining_balance` and `payment_status`
+     * strictly within the valid enum `['unpaid', 'partial', 'paid']` using
+     * completed non-penalty payment transactions (`SUM(inflow) - SUM(outflow)`).
+     */
+    public function recalculateFinancials(bool $save = true): self
+    {
+        $netPaid = $this->netPaidAmount(false);
         $totalBill = max(0.0, (float) $this->total_bill);
         $remainingBalance = max(0.0, round($totalBill - $netPaid, 2));
 

@@ -42,7 +42,7 @@ class CategoryController extends Controller
             ]);
         }
 
-        $perPage = (int) $request->get('per_page', 20);
+        $perPage = max(1, min(50, (int) $request->get('per_page', 20)));
         $categories = $query->orderBy('name')->paginate($perPage);
 
         if ($categories->currentPage() > $categories->lastPage() && $categories->lastPage() > 0) {

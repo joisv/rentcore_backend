@@ -13,6 +13,7 @@ use App\Tenancy\TenantContext;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 
@@ -27,18 +28,18 @@ class ShiftController extends Controller
         $tenantContext = app(TenantContext::class);
         $businessId = $tenantContext->getBusinessId();
 
-        $branchId = $request->get('branch_id')
-            ?? $request->header('X-Branch-Id')
-            ?? $tenantContext->getBranchId()
-            ?? $user->affiliate_id;
-
-        if (!$branchId && $businessId) {
-            $defaultBranch = Affiliate::where('business_id', $businessId)
-                ->where('is_active', true)
-                ->orderBy('is_central', 'desc')
-                ->first();
-            $branchId = $defaultBranch?->id;
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            !$tenantContext->isBranchRestricted(),
+            fallbackCentral: true,
+            fallbackBranchId: $user?->affiliate_id ? (int) $user->affiliate_id : null
+        );
+        if ($scope['error']) {
+            return $scope['error'];
         }
+
+        $branchId = $scope['branch_id'];
 
         if (!$branchId) {
             return response()->json([
@@ -126,78 +127,73 @@ class ShiftController extends Controller
             return $denied;
         }
 
-        $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
-            ->where('id', (int)$branchId)
-            ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
-            ->where('is_active', true)
-            ->first();
-        if (!$branch) {
-            throw ValidationException::withMessages([
-                'branch_id' => ['Cabang tidak ditemukan atau tidak aktif.'],
+        return DB::transaction(function () use ($validated, $user, $businessId, $branchId): JsonResponse {
+            $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('id', (int)$branchId)
+                ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
+                ->where('is_active', true)
+                ->lockForUpdate()
+                ->first();
+            if (!$branch) {
+                throw ValidationException::withMessages([
+                    'branch_id' => ['Cabang tidak ditemukan atau tidak aktif.'],
+                ]);
+            }
+
+            // Lock existing open shift rows for this branch to prevent concurrent duplicate opens
+            $existingShift = CashDrawerShift::where('branch_id', $branch->id)
+                ->where('status', 'open')
+                ->lockForUpdate()
+                ->first();
+
+            if ($existingShift) {
+                throw ValidationException::withMessages([
+                    'shift' => ['Shift kasir di cabang ini masih terbuka (Shift: ' . $existingShift->shift_number . '). Harap lakukan tutup shift terlebih dahulu.'],
+                ]);
+            }
+
+            $datePrefix = \App\Services\TimezoneService::businessDatePrefix($branch->business);
+            $shiftNumber = sprintf('SHF-%s-%s-%s', $branch->code ?? 'CBG', $datePrefix, strtoupper(substr((string) \Illuminate\Support\Str::ulid(), -8)));
+
+            $shift = CashDrawerShift::create([
+                'business_id' => $businessId ?? $branch->business_id,
+                'branch_id' => $branch->id,
+                'shift_number' => $shiftNumber,
+                'opened_by' => $user->id,
+                'opened_at' => Carbon::now(),
+                'opening_cash_float' => (float)$validated['opening_cash_float'],
+                'status' => 'open',
+                'closing_notes' => $validated['notes'] ?? null,
             ]);
-        }
 
-        // Check if an open shift already exists
-        $existingShift = CashDrawerShift::where('branch_id', $branchId)
-            ->where('status', 'open')
-            ->first();
+            AuditLogService::log(
+                $user,
+                'cash_shift.opened',
+                'CashDrawerShift',
+                $shift->shift_number,
+                [
+                    'opening_float' => $shift->opening_cash_float,
+                    'branch' => $branch->name,
+                ]
+            );
 
-        if ($existingShift) {
-            throw ValidationException::withMessages([
-                'shift' => ['Shift kasir di cabang ini masih terbuka (Shift: ' . $existingShift->shift_number . '). Harap lakukan tutup shift terlebih dahulu.'],
-            ]);
-        }
-
-        $datePrefix = Carbon::now()->format('ymd');
-        $baseShiftNumber = sprintf('SHF-%s-%s', $branch->code ?? 'CBG', $datePrefix);
-        $latestShift = CashDrawerShift::withoutGlobalScopes()
-            ->where('shift_number', 'like', "{$baseShiftNumber}-%")
-            ->latest('id')
-            ->first();
-        $nextSeq = 1;
-        if ($latestShift && preg_match('/-(\d{4})$/', $latestShift->shift_number, $matches)) {
-            $nextSeq = (int)$matches[1] + 1;
-        }
-        $shiftNumber = sprintf('%s-%04d', $baseShiftNumber, $nextSeq);
-
-        $shift = CashDrawerShift::create([
-            'business_id' => $businessId ?? $branch->business_id,
-            'branch_id' => $branch->id,
-            'shift_number' => $shiftNumber,
-            'opened_by' => $user->id,
-            'opened_at' => Carbon::now(),
-            'opening_cash_float' => (float)$validated['opening_cash_float'],
-            'status' => 'open',
-            'closing_notes' => $validated['notes'] ?? null,
-        ]);
-
-        AuditLogService::log(
-            $user,
-            'cash_shift.opened',
-            'CashDrawerShift',
-            $shift->shift_number,
-            [
-                'opening_float' => $shift->opening_cash_float,
-                'branch' => $branch->name,
-            ]
-        );
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Shift kasir berhasil dibuka.',
-            'data' => [
-                'id' => $shift->id,
-                'shift_number' => $shift->shift_number,
-                'branch_id' => $shift->branch_id,
-                'branch_name' => $branch->name,
-                'opened_by' => $shift->opened_by,
-                'opened_by_name' => $user->name,
-                'opening_cash_float' => (float)$shift->opening_cash_float,
-                'opened_at' => $shift->opened_at->toIso8601String(),
-                'status' => $shift->status,
-                'closing_notes' => $shift->closing_notes,
-            ],
-        ], 201);
+            return response()->json([
+                'success' => true,
+                'message' => 'Shift kasir berhasil dibuka.',
+                'data' => [
+                    'id' => $shift->id,
+                    'shift_number' => $shift->shift_number,
+                    'branch_id' => $shift->branch_id,
+                    'branch_name' => $branch->name,
+                    'opened_by' => $shift->opened_by,
+                    'opened_by_name' => $user->name,
+                    'opening_cash_float' => (float)$shift->opening_cash_float,
+                    'opened_at' => $shift->opened_at->toIso8601String(),
+                    'status' => $shift->status,
+                    'closing_notes' => $shift->closing_notes,
+                ],
+            ], 201);
+        });
     }
 
     /**
@@ -222,6 +218,7 @@ class ShiftController extends Controller
             $businessId ? (int) $businessId : null,
             'shift.close',
             function () use ($request, $validated, $user, $tenantContext, $businessId): JsonResponse {
+        return DB::transaction(function () use ($request, $validated, $user, $tenantContext, $businessId): JsonResponse {
         $shiftQuery = CashDrawerShift::where('status', 'open')
             ->when($businessId, fn($q) => $q->where('business_id', $businessId));
 
@@ -247,7 +244,7 @@ class ShiftController extends Controller
             $shiftQuery->where('branch_id', (int)$branchId);
         }
 
-        $shift = $shiftQuery->latest('opened_at')->first();
+        $shift = $shiftQuery->latest('opened_at')->lockForUpdate()->first();
 
         if (!$shift) {
             throw ValidationException::withMessages([
@@ -336,6 +333,7 @@ class ShiftController extends Controller
                 'status' => $shift->status,
             ],
         ]);
+        });
             }
         );
     }
@@ -413,24 +411,18 @@ class ShiftController extends Controller
         $tenantContext = app(TenantContext::class);
         $businessId = $tenantContext->getBusinessId();
 
-        $isAllBranches = $request->boolean('all_branches')
-            || in_array((string) $request->get('branch_id'), ['all', '-1'], true);
-
-        if ($tenantContext->isBranchRestricted() && $isAllBranches) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat riwayat shift seluruh cabang.',
-                'code' => 'BRANCH_ACCESS_DENIED',
-            ], 403);
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            !$tenantContext->isBranchRestricted()
+        );
+        if ($scope['error']) {
+            return $scope['error'];
         }
 
-        $rawBranchId = $isAllBranches
-            ? null
-            : ($request->get('branch_id') ?? ($request->header('X-Branch-Id') ?: null) ?? $tenantContext->getBranchId());
-        $branchId = ($rawBranchId !== null && $rawBranchId !== '' && $rawBranchId !== 'null') ? (int) $rawBranchId : null;
+        $branchId = $scope['branch_id'];
 
         if ($tenantContext->isBranchRestricted()) {
-            $branchId = $branchId ?? $tenantContext->getBranchId();
             if (!$branchId || ($denied = $this->authorizeBranchAccess($request, (int)$branchId, $businessId))) {
                 return $denied ?? response()->json([
                     'success' => false,
@@ -513,13 +505,16 @@ class ShiftController extends Controller
         $tenantContext = app(TenantContext::class);
         $businessId = $tenantContext->getBusinessId();
 
-        $rawBranchId = $request->get('branch_id')
-            ?? ($request->header('X-Branch-Id') ?: null)
-            ?? $tenantContext->getBranchId()
-            ?? ($tenantContext->isBranchRestricted() ? $user?->affiliate_id : null);
-        $branchId = ($rawBranchId !== null && $rawBranchId !== '' && $rawBranchId !== 'null' && $rawBranchId !== 'all')
-            ? (int) $rawBranchId
-            : null;
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            true
+        );
+        if ($scope['error']) {
+            return $scope['error'];
+        }
+
+        $branchId = $scope['branch_id'];
 
         if ($branchId !== null) {
             if ($denied = $this->authorizeBranchAccess($request, $branchId, $businessId)) {
@@ -588,11 +583,11 @@ class ShiftController extends Controller
                 $statusMessage = 'Shift kasir sedang aktif melayani transaksi.';
             }
         } else {
-            // Check if shift was closed today
+            // Check if shift was closed today (compare in UTC against DB closed_at column)
             $closedShiftToday = CashDrawerShift::where('status', 'closed')
                 ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
                 ->when($branchId, fn($q) => $q->where('branch_id', $branchId))
-                ->whereBetween('closed_at', [$shiftOpenDt, $now])
+                ->whereBetween('closed_at', [$shiftOpenDt->copy()->utc(), $now->copy()->utc()])
                 ->latest('closed_at')
                 ->first();
 

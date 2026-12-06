@@ -93,6 +93,7 @@ class RentalUnitExchangeTest extends TestCase
             'business_id' => $this->business->id,
             'user_id' => $this->manager->id,
             'role' => 'admin',
+            'manager_override_pin' => Hash::make('123456'),
             'is_active' => true,
         ]);
 

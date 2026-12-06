@@ -8,12 +8,8 @@ use App\Models\BookingItem;
 use App\Models\Business;
 use App\Models\PaymentMethod;
 use App\Models\PaymentTransaction;
-use App\Models\PricingTier;
-use App\Models\RentalExtension;
 use App\Models\RentalUnitExchange;
 use App\Models\User;
-use App\Models\Voucher;
-use App\Models\VoucherUsage;
 use App\Services\AuditLogService;
 use App\Services\BookingAvailabilityService;
 use App\Services\BookingService;
@@ -21,10 +17,8 @@ use App\Services\ExchangeService;
 use App\Services\IdempotencyService;
 use App\Services\LateFeeCalculatorService;
 use App\Services\ManagerPinVerificationService;
-use App\Services\PricingService;
 use App\Services\ReturnService;
 use App\Services\ShiftEnforcementService;
-use App\Services\VoucherService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -37,10 +31,8 @@ class BookingController extends Controller
         protected BookingService $bookingService,
         protected ReturnService $returnService,
         protected ExchangeService $exchangeService,
-        protected PricingService $pricingService,
         protected BookingAvailabilityService $availabilityService,
-        protected LateFeeCalculatorService $lateFeeCalculator,
-        protected VoucherService $voucherService
+        protected LateFeeCalculatorService $lateFeeCalculator
     ) {}
 
     /**
@@ -80,92 +72,31 @@ class BookingController extends Controller
             'creator',
         ]);
 
-        $isAllBranches = $request->boolean('all_branches')
-            || $request->get('branch_id') === 'all'
-            || $request->get('branch_id') === '-1';
-
-        $rawBranchId = $isAllBranches ? null : (
-            $request->get('branch_id')
-            ?? $request->get('affiliate_id')
-            ?? $request->header('X-Branch-Id')
-            ?? ($tenantContext->hasActiveBranch() ? $tenantContext->getBranchId() : null)
-        );
-
-        $branchId = ($rawBranchId !== null && $rawBranchId !== '' && $rawBranchId !== 'null')
-            ? (int)$rawBranchId
-            : null;
-
         $canAccessConsolidated = $tenantContext->canAccessConsolidated() || $isOwner || $isSuperAdmin;
 
-        if (!$canAccessConsolidated) {
-            if ($isAllBranches) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Akses ditolak. Anda tidak berwenang melihat transaksi sewa seluruh cabang.',
-                ], 403);
-            }
-            $allowedBranches = $user ? $user->getBranchIdsForBusiness($businessId) : [];
-            if (empty($allowedBranches) && $user && $user->affiliate_id) {
-                $allowedBranches = [(int)$user->affiliate_id];
-            }
-            if ($branchId !== null && !in_array((int)$branchId, $allowedBranches, true)) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Akses ditolak. Anda tidak berwenang melihat transaksi sewa cabang lain.',
-                ], 403);
-            }
-            if ($branchId === null && !empty($allowedBranches)) {
-                $branchId = $allowedBranches[0];
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            $canAccessConsolidated,
+            false,
+            false,
+            $user?->affiliate_id ? (int) $user->affiliate_id : null,
+            true,
+            404
+        );
+        if ($scope['error']) {
+            return $scope['error'];
+        }
+
+        $branchId = $scope['branch_id'];
+
+        if ($scope['all_branches'] || $branchId !== null) {
+            $query->withoutGlobalScope(\App\Scopes\TenantScope::class);
+            if ($businessId) {
+                $query->where('bookings.business_id', $businessId);
             }
             if ($branchId !== null) {
-                $query->where('bookings.affiliate_id', (int)$branchId);
-            }
-        } else {
-            if ($isAllBranches) {
-                $query->withoutGlobalScope(\App\Scopes\TenantScope::class);
-                if ($businessId) {
-                    $query->where('bookings.business_id', $businessId);
-                }
-            } elseif ($branchId !== null) {
-                // Verify the requested branch belongs to this business
-                if ($businessId) {
-                    $branchValid = \App\Models\Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
-                        ->where('id', $branchId)
-                        ->where('business_id', $businessId)
-                        ->exists();
-
-                    if (!$branchValid) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => 'Cabang tidak ditemukan atau tidak berada dalam bisnis Anda.',
-                        ], 404);
-                    }
-                }
-
-                $query->withoutGlobalScope(\App\Scopes\TenantScope::class);
-                if ($businessId) {
-                    $query->where('bookings.business_id', $businessId);
-                }
-                $query->where('bookings.affiliate_id', (int)$branchId);
-            } else {
-                // Owner / Consolidated user did not specify all_branches and did not specify a branch
-                // Scope to user's assigned branch if available, or first active branch of business
-                $fallbackBranch = $user && $user->affiliate_id ? (int)$user->affiliate_id : null;
-                if (!$fallbackBranch && $businessId) {
-                    $firstBranch = \App\Models\Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
-                        ->where('business_id', $businessId)
-                        ->where('is_active', true)
-                        ->first();
-                    $fallbackBranch = $firstBranch?->id;
-                }
-
-                if ($fallbackBranch) {
-                    $query->withoutGlobalScope(\App\Scopes\TenantScope::class);
-                    if ($businessId) {
-                        $query->where('bookings.business_id', $businessId);
-                    }
-                    $query->where('bookings.affiliate_id', $fallbackBranch);
-                }
+                $query->where('bookings.affiliate_id', (int) $branchId);
             }
         }
 
@@ -211,16 +142,6 @@ class BookingController extends Controller
 
         $perPage = max(1, min(50, (int) $request->get('per_page', 15)));
         $bookings = $query->orderBy('created_at', 'desc')->paginate($perPage);
-
-        $nowUtc = Carbon::now('UTC');
-        $bookings->getCollection()->transform(function (Booking $b) use ($nowUtc) {
-            if (in_array($b->status, ['rented', 'active'], true) && $b->end_at && Carbon::parse($b->end_at)->setTimezone('UTC')->lt($nowUtc)) {
-                $breakdown = $this->lateFeeCalculator->calculate($b);
-                $b->setAttribute('late_fee_breakdown', $breakdown);
-                $b->setAttribute('late_fee_preview', $breakdown);
-            }
-            return $b;
-        });
 
         return response()->json([
             'success' => true,
@@ -580,6 +501,7 @@ class BookingController extends Controller
             'payment_method' => 'nullable|string|max:50',
             'payment_channel' => 'nullable|string|max:50',
             'cash_received' => 'nullable|numeric|min:0',
+            'manager_pin' => 'nullable|string',
             'notes' => 'nullable|string|max:255',
             'idempotency_key' => 'nullable|string|max:64',
         ]);
@@ -592,296 +514,28 @@ class BookingController extends Controller
         }
 
         $idempotencyKey = $request->idempotency_key ?? $request->header('X-Idempotency-Key');
-        if ($idempotencyKey) {
-            $existingTx = PaymentTransaction::where('booking_id', $id)
-                ->where('idempotency_key', $idempotencyKey)
-                ->first();
-            if ($existingTx) {
-                $booking = Booking::with(['items.asset.model', 'extensions', 'payments.paymentMethod'])->findOrFail($id);
-                $latestExt = $booking->extensions()->latest()->first();
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Permintaan perpanjangan sewa telah berhasil diproses sebelumnya (Idempotent).',
-                    'data' => [
-                        'booking' => $booking,
-                        'extension' => $latestExt,
-                        'adjustment' => $latestExt,
-                        'payment' => $existingTx,
-                        'voucher_id' => $latestExt?->voucher_id,
-                        'voucher_code' => $latestExt?->voucher_code,
-                        'extension_subtotal' => $latestExt?->extension_subtotal !== null ? (float) $latestExt->extension_subtotal : null,
-                        'discount_amount' => $latestExt?->discount_amount !== null ? (float) $latestExt->discount_amount : 0.0,
-                        'net_extension_amount' => $latestExt?->net_extension_amount !== null ? (float) $latestExt->net_extension_amount : null,
-                        'is_idempotent' => true,
-                    ],
-                ], 200);
-            }
-        }
+        $contextBizId = app(\App\Tenancy\TenantContext::class)->getBusinessId()
+            ?? $request->user()?->current_business_id
+            ?? $request->user()?->business_id;
 
-        return DB::transaction(function () use ($request, $id, $idempotencyKey) {
-            $user = $request->user();
-            $tenantContext = app(\App\Tenancy\TenantContext::class);
-            $businessId = $tenantContext->getBusinessId() ?? $user?->current_business_id ?? $user?->business_id;
-
-            $booking = Booking::with(['items.asset.model', 'affiliate'])
-                ->lockForUpdate()
-                ->findOrFail($id);
-
-            if ($booking->status !== 'rented') {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Hanya rental berstatus aktif (rented) yang dapat diperpanjang.',
-                ], 422);
-            }
-
-            $additionalHours = (int)$request->additional_hours;
-            $previousEndAt = Carbon::parse($booking->end_at)->utc();
-            $newEndAt = (clone $previousEndAt)->addHours($additionalHours);
-
-            // Collision check: verify active asset is not booked for subsequent confirmed reservation
-            $activeItems = $booking->activeItems->isNotEmpty() ? $booking->activeItems : $booking->items;
-            $assetIds = $activeItems->pluck('asset_id')->toArray();
-            $collision = Booking::where('id', '!=', $booking->id)
-                ->whereIn('status', ['booked', 'reserved', 'confirmed', 'rented', 'active'])
-                ->whereHas('items', function ($iq) use ($assetIds) {
-                    $iq->whereIn('asset_id', $assetIds)
-                       ->where(function ($sq) {
-                           $sq->whereNull('status')->orWhere('status', 'active');
-                       });
-                })
-                ->where(function ($tq) use ($previousEndAt, $newEndAt) {
-                    $tq->where('start_at', '<', $newEndAt)
-                       ->where('end_at', '>', $previousEndAt);
-                })
-                ->first();
-
-            if ($collision) {
-                return response()->json([
-                    'success' => false,
-                    'message' => "Tidak dapat memperpanjang sewa. Perangkat telah dipesan untuk jadwal berikutnya (Booking: {$collision->booking_code}).",
-                ], 422);
-            }
-
-            // Authoritative server-side price calculation from PricingTier
-            $firstItem = $booking->active_item ?? $booking->items()->first();
-            $modelId = $firstItem?->asset?->model_id;
-            $serverFee = 0.0;
-
-            if ($modelId) {
-                $exactTier = PricingTier::where('model_id', $modelId)
-                    ->where('is_active', true)
-                    ->where('duration_hours', $additionalHours)
-                    ->first();
-
-                if ($exactTier) {
-                    $serverFee = (float)$exactTier->price;
-                } else {
-                    $anyTier = PricingTier::where('model_id', $modelId)
-                        ->where('is_active', true)
-                        ->where('extension_hourly_rate', '>', 0)
-                        ->first();
-                    $hourlyRate = $anyTier ? (float)$anyTier->extension_hourly_rate : 15000.00;
-                    $serverFee = $additionalHours * $hourlyRate;
-                }
-            } else {
-                $serverFee = $additionalHours * 15000.00;
-            }
-
-            $extensionSubtotal = $request->filled('extension_subtotal')
-                ? (float) $request->input('extension_subtotal')
-                : ($request->filled('additional_fee') ? (float) $request->input('additional_fee') : $serverFee);
-            $extensionSubtotal = max(0.0, round($extensionSubtotal, 2));
-
-            $voucher = null;
-            $extensionDiscountAmount = 0.00;
-            if ($request->filled('voucher_code') || $request->filled('voucher_id')) {
-                $voucherResult = $this->voucherService->validateVoucher(
-                    $request->input('voucher_code'),
-                    $extensionSubtotal,
-                    $booking->customer_id ? (int) $booking->customer_id : null,
-                    $booking->affiliate_id ? (int) $booking->affiliate_id : null,
-                    $booking->business_id ? (int) $booking->business_id : ($businessId ? (int) $businessId : null),
-                    $request->filled('voucher_id') ? (int) $request->input('voucher_id') : null,
-                    true
-                );
-                $voucher = Voucher::withoutGlobalScopes()->lockForUpdate()->findOrFail($voucherResult['voucher_id']);
-                $extensionDiscountAmount = (float) $voucherResult['calculated_discount'];
-                $voucher->increment('usage_count');
-
-                if ($booking->customer_id) {
-                    VoucherUsage::create([
-                        'voucher_id' => $voucher->id,
-                        'booking_id' => $booking->id,
-                        'customer_id' => $booking->customer_id,
-                        'discount_amount' => $extensionDiscountAmount,
-                        'used_at' => Carbon::now(),
-                    ]);
-                }
-            }
-
-            $netExtensionAmount = max(0.0, round($extensionSubtotal - $extensionDiscountAmount, 2));
-
-            $extension = RentalExtension::create([
-                'booking_id' => $booking->id,
-                'extended_by' => $request->user()->id,
-                'adjustment_type' => 'increase',
-                'hours_delta' => $additionalHours,
-                'fee_delta' => $netExtensionAmount,
-                'previous_end_at' => $previousEndAt,
-                'new_end_at' => $newEndAt,
-                'additional_hours' => $additionalHours,
-                'additional_fee' => $netExtensionAmount,
-                'voucher_id' => $voucher?->id,
-                'voucher_code' => $voucher?->code,
-                'extension_subtotal' => $extensionSubtotal,
-                'discount_amount' => $extensionDiscountAmount,
-                'net_extension_amount' => $netExtensionAmount,
-            ]);
-
-            $newTotalBill = (float)$booking->total_bill + $netExtensionAmount;
-            $paymentTx = null;
-
-            if ($netExtensionAmount > 0 && ($request->filled('payment_method_id') || $request->filled('payment_method') || $request->filled('payment_channel'))) {
-                $paymentMethod = PaymentMethod::resolveFromInput(
-                    $request->input('payment_method_id'),
-                    $request->input('payment_method'),
-                    $request->input('payment_channel')
-                );
-                if (!$paymentMethod) {
-                    throw ValidationException::withMessages([
-                        'payment_method_id' => ['Metode pembayaran tidak valid atau tidak ditemukan.'],
-                    ]);
-                }
-                $isCash = strtoupper($paymentMethod->code) === 'CASH' || stripos($paymentMethod->name, 'tunai') !== false;
-
-                $branchId = (int)($booking->affiliate_id ?? $request->header('X-Branch-Id') ?? $request->user()->affiliate_id);
-
-                // Enforce business & branch payment method availability
-                $business = Business::find($booking->business_id);
-                if ($business && !$business->isPaymentMethodEnabled($paymentMethod, $branchId)) {
-                    throw ValidationException::withMessages([
-                        'payment_method_id' => ["Metode pembayaran {$paymentMethod->name} sedang dinonaktifkan oleh pemilik usaha."],
-                    ]);
-                }
-
-                $activeShift = ShiftEnforcementService::requireActiveShift(
-                    $branchId,
+        return IdempotencyService::execute(
+            $request,
+            $contextBizId ? (int) $contextBizId : null,
+            'booking.extend',
+            function () use ($request, $id, $idempotencyKey, $contextBizId): JsonResponse {
+                $result = $this->bookingService->extendBooking(
+                    $id,
+                    $request->all(),
                     $request->user(),
-                    $isCash,
-                    'memproses pembayaran perpanjangan sewa di kasir'
+                    $contextBizId ? (int) $contextBizId : null,
+                    $idempotencyKey,
+                    $request->header('X-Branch-Id'),
+                    $request->ip()
                 );
 
-                if ($isCash) {
-                    $cashReceived = (float)($request->cash_received ?? $netExtensionAmount);
-                    if ($cashReceived < $netExtensionAmount) {
-                        throw ValidationException::withMessages([
-                            'cash_received' => [
-                                'Jumlah uang tunai yang diterima (Rp ' . number_format($cashReceived, 0, ',', '.') . 
-                                ') kurang dari biaya perpanjangan (Rp ' . number_format($netExtensionAmount, 0, ',', '.') . ').'
-                            ],
-                        ]);
-                    }
-                    $cashChange = max(0, $cashReceived - $netExtensionAmount);
-                } else {
-                    $cashReceived = $netExtensionAmount;
-                    $cashChange = 0.00;
-                }
-
-                $datePrefix = Carbon::now()->format('ymd');
-                $countToday = PaymentTransaction::withoutGlobalScopes()
-                    ->where('business_id', $booking->business_id ?? $request->user()->business_id)
-                    ->whereDate('transacted_at', Carbon::today())
-                    ->count() + 1;
-                $randomSuffix = strtoupper(\Illuminate\Support\Str::random(3));
-                $txCode = sprintf('TX-EXT-%s-%04d-%s', $datePrefix, $countToday, $randomSuffix);
-                $receiptNumber = sprintf('REC-EXT-%s-%s-%s', $booking->affiliate->code ?? 'PST', $datePrefix, strtoupper(\Illuminate\Support\Str::random(4)));
-
-                try {
-                    $paymentTx = PaymentTransaction::create([
-                        'business_id' => $booking->business_id ?? $request->user()->business_id,
-                        'branch_id' => $booking->affiliate_id,
-                        'shift_id' => $activeShift->id,
-                        'status' => 'completed',
-                        'transaction_code' => $txCode,
-                        'receipt_number' => $receiptNumber,
-                        'idempotency_key' => $idempotencyKey,
-                        'booking_id' => $booking->id,
-                        'payment_method_id' => $paymentMethod->id,
-                        'processed_by' => $request->user()->id,
-                        'type' => 'extension',
-                        'direction' => 'inflow',
-                        'amount' => $netExtensionAmount,
-                        'voucher_id' => $voucher?->id,
-                        'voucher_code' => $voucher?->code,
-                        'extension_subtotal' => $extensionSubtotal,
-                        'discount_amount' => $extensionDiscountAmount,
-                        'net_extension_amount' => $netExtensionAmount,
-                        'cash_received' => $cashReceived,
-                        'cash_change' => $cashChange,
-                        'notes' => $request->notes ?? "Pembayaran perpanjangan sewa {$additionalHours} jam",
-                        'transacted_at' => Carbon::now(),
-                    ]);
-                } catch (\Illuminate\Database\UniqueConstraintViolationException | \Illuminate\Database\QueryException $e) {
-                    if ($idempotencyKey) {
-                        $paymentTx = PaymentTransaction::where('idempotency_key', $idempotencyKey)->first();
-                    }
-                    if (!$paymentTx) {
-                        throw $e;
-                    }
-                }
+                return response()->json($result['payload'], $result['status']);
             }
-
-            $booking->end_at = $newEndAt;
-            $booking->duration_hours = $booking->duration_hours + $additionalHours;
-            $booking->subtotal_amount = (float)$booking->subtotal_amount + $extensionSubtotal;
-            $booking->discount_amount = (float)$booking->discount_amount + $extensionDiscountAmount;
-            if ($voucher && !$booking->voucher_id) {
-                $booking->voucher_id = $voucher->id;
-            }
-            $booking->total_bill = $newTotalBill;
-            $booking->recalculateFinancials();
-
-            // Immutable Audit Log
-            AuditLogService::log(
-                $request->user(),
-                'booking.extended',
-                'RentalExtension',
-                $extension->id,
-                [
-                    'booking_code' => $booking->booking_code,
-                    'additional_hours' => $additionalHours,
-                    'extension_subtotal' => $extensionSubtotal,
-                    'discount_amount' => $extensionDiscountAmount,
-                    'net_extension_amount' => $netExtensionAmount,
-                    'voucher_code' => $voucher?->code,
-                    'additional_fee' => $netExtensionAmount,
-                    'new_end_at' => $newEndAt->toDateTimeString(),
-                    'payment_recorded' => $paymentTx !== null,
-                ],
-                [
-                    'previous_end_at' => $previousEndAt->toDateTimeString(),
-                ],
-                $request->ip(),
-                $booking->affiliate_id
-            );
-
-            return response()->json([
-                'success' => true,
-                'message' => "Sewa berhasil diperpanjang {$additionalHours} jam hingga {$newEndAt->format('d M Y, H:i')}.",
-                'data' => [
-                    'booking' => $booking->fresh(['items.asset.model', 'extensions', 'payments.paymentMethod']),
-                    'extension' => $extension,
-                    'adjustment' => $extension,
-                    'payment' => $paymentTx,
-                    'voucher_id' => $voucher?->id,
-                    'voucher_code' => $voucher?->code,
-                    'extension_subtotal' => $extensionSubtotal,
-                    'discount_amount' => $extensionDiscountAmount,
-                    'net_extension_amount' => $netExtensionAmount,
-                    'receipt_number' => $paymentTx?->receipt_number,
-                ],
-            ]);
-        });
+        );
     }
 
     /**
@@ -928,589 +582,29 @@ class BookingController extends Controller
         }
 
         $idempotencyKey = $validated['idempotency_key'] ?? $request->header('X-Idempotency-Key');
-        if (!empty($idempotencyKey)) {
-            $existingTx = PaymentTransaction::where('booking_id', $id)
-                ->where('idempotency_key', $idempotencyKey)
-                ->first();
-            if ($existingTx) {
-                $existingBooking = Booking::with(['items.asset.model.category', 'extensions', 'payments.paymentMethod'])->findOrFail($id);
-                $latestAdj = $existingBooking->extensions()->latest('id')->first();
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Penyesuaian durasi sewa telah diproses sebelumnya (Idempotent).',
-                    'data' => [
-                        'booking' => $existingBooking,
-                        'adjustment' => $latestAdj,
-                        'extension' => $latestAdj,
-                        'payment' => $existingTx,
-                        'voucher_id' => $latestAdj?->voucher_id,
-                        'voucher_code' => $latestAdj?->voucher_code,
-                        'extension_subtotal' => $latestAdj?->extension_subtotal !== null ? (float) $latestAdj->extension_subtotal : null,
-                        'discount_amount' => $latestAdj?->discount_amount !== null ? (float) $latestAdj->discount_amount : 0.0,
-                        'net_extension_amount' => $latestAdj?->net_extension_amount !== null ? (float) $latestAdj->net_extension_amount : null,
-                        'fee_delta' => (float)$existingTx->amount,
-                        'new_end_at' => Carbon::parse($existingBooking->end_at)->toIso8601String(),
-                        'is_idempotent' => true,
-                    ],
-                ]);
-            }
-        }
+        $contextBizId = app(\App\Tenancy\TenantContext::class)->getBusinessId()
+            ?? $request->user()?->current_business_id
+            ?? $request->user()?->business_id;
 
-        return DB::transaction(function () use ($request, $validated, $id, $idempotencyKey) {
-            $user = $request->user();
-            $tenantContext = app(\App\Tenancy\TenantContext::class);
-            $businessId = $tenantContext->getBusinessId() ?? $user->current_business_id ?? $user->business_id;
-
-            $booking = Booking::with(['items.asset.model.category', 'affiliate', 'payments'])
-                ->lockForUpdate()
-                ->findOrFail($id);
-
-            if ($businessId && $booking->business_id !== (int)$businessId) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Anda tidak memiliki wewenang untuk mengubah durasi sewa pada bisnis ini.',
-                ], 403);
-            }
-
-            // Guardrail 1: Booking Status Check
-            if (!in_array($booking->status, ['rented', 'confirmed'])) {
-                return response()->json([
-                    'success' => false,
-                    'message' => "Penyesuaian durasi tidak diizinkan untuk rental berstatus '{$booking->status}'.",
-                ], 422);
-            }
-
-            // Guardrail 2: Overdue Check
-            if ($booking->status === 'rented' && Carbon::parse($booking->end_at)->isPast()) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Rental yang sudah melewati batas waktu (overdue) tidak dapat dikurangi atau diubah durasinya melalui menu ini.',
-                ], 422);
-            }
-
-            $direction = $validated['direction'];
-            $hoursDelta = (int)$validated['hours_delta'];
-            $signedDelta = ($direction === 'increase') ? $hoursDelta : -$hoursDelta;
-            $previousEndAt = Carbon::parse($booking->end_at);
-            $newEndAt = (clone $previousEndAt);
-
-            // Optimistic Concurrency Check
-            if (!empty($validated['current_end_at'])) {
-                $clientEndAt = Carbon::parse($validated['current_end_at']);
-                if ($previousEndAt->ne($clientEndAt)) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Data rental telah diperbarui oleh staf lain. Silakan muat ulang halaman sebelum mencoba kembali.',
-                    ], 409);
-                }
-            }
-
-            // Resolve target item
-            $targetItemId = $validated['booking_item_id'] ?? null;
-            $targetItem = null;
-            $isTargetAddon = false;
-
-            if ($targetItemId) {
-                $targetItem = $booking->items->where('id', $targetItemId)->first();
-                if (!$targetItem) {
-                    throw ValidationException::withMessages([
-                        'booking_item_id' => ['Item sewa tidak ditemukan dalam pesanan ini.'],
-                    ]);
-                }
-                $isTargetAddon = $targetItem->item_type === 'addon';
-            } else {
-                $targetItem = $booking->active_item ?? $booking->items->where('item_type', 'primary')->first() ?? $booking->items->first();
-                $isTargetAddon = false;
-            }
-
-            if (!$targetItem || !$targetItem->asset || !$targetItem->asset->model) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Data perangkat atau model unit tidak valid.',
-                ], 422);
-            }
-
-            $targetModel = $targetItem->asset->model;
-            $managerApprovedBy = null;
-            $feeDelta = 0.00;
-            $hasVoucherInput = $request->filled('voucher_code') || $request->filled('voucher_id');
-
-            if ($isTargetAddon) {
-                // --- TARGET: INDIVIDUAL ADD-ON ---
-                $currentAddonHours = (int)($targetItem->duration_value ?? $booking->duration_hours);
-                $newAddonHours = $currentAddonHours + $signedDelta;
-
-                if ($newAddonHours < 1) {
-                    throw ValidationException::withMessages([
-                        'hours_delta' => ["Durasi add-on tidak boleh kurang dari 1 jam (Durasi saat ini: {$currentAddonHours} jam)."],
-                    ]);
-                }
-
-                $newEndAt = $previousEndAt;
-                if ($direction === 'increase') {
-                    $potentialNewEndAt = Carbon::parse($booking->start_at)->addHours($newAddonHours);
-                    if ($potentialNewEndAt->gt($previousEndAt)) {
-                        // Forward Collision Check for this specific add-on asset
-                        $collision = Booking::where('id', '!=', $booking->id)
-                            ->whereIn('status', ['booked', 'reserved', 'confirmed', 'rented', 'active'])
-                            ->whereHas('items', function ($iq) use ($targetItem) {
-                                $iq->where('asset_id', $targetItem->asset_id)
-                                   ->where(function ($sq) {
-                                       $sq->whereNull('status')->orWhere('status', 'active');
-                                   });
-                            })
-                            ->where(function ($tq) use ($previousEndAt, $potentialNewEndAt) {
-                                $tq->where('start_at', '<', $potentialNewEndAt)
-                                   ->where('end_at', '>', $previousEndAt);
-                            })
-                            ->first();
-
-                        if ($collision) {
-                            return response()->json([
-                                'success' => false,
-                                'message' => "Tidak dapat memperpanjang add-on. Aksesoris {$targetModel->name} telah dipesan untuk jadwal berikutnya (Booking: {$collision->booking_code}).",
-                            ], 422);
-                        }
-
-                        $newEndAt = $potentialNewEndAt;
-                        $booking->duration_hours = $newAddonHours;
-                        $booking->end_at = $newEndAt;
-                    }
-                }
-
-                $oldPrice = (float)$targetItem->unit_price;
-                $serverPrice = $this->pricingService->calculateItemPriceForDuration($targetModel, $newAddonHours);
-                $serverDelta = $serverPrice - $oldPrice;
-                $standaloneAddonDelta = $this->pricingService->calculateItemPriceForDuration($targetModel, $hoursDelta);
-
-                if ($direction === 'increase' && ($request->filled('extension_subtotal') || $request->filled('additional_fee'))) {
-                    $feeDelta = $request->filled('extension_subtotal')
-                        ? (float) $request->input('extension_subtotal')
-                        : (float) $request->input('additional_fee');
-                    if (
-                        !$hasVoucherInput &&
-                        abs($feeDelta - $serverDelta) > 0.01 &&
-                        abs($feeDelta - $standaloneAddonDelta) > 0.01
-                    ) {
-                        $matchingManager = ManagerPinVerificationService::verify(
-                            $user,
-                            $validated['manager_pin'] ?? null,
-                            $businessId ? (int)$businessId : null,
-                            (int)$booking->affiliate_id,
-                            'Override nominal biaya penyesuaian durasi memerlukan otorisasi PIN Manager.',
-                            $request->ip(),
-                            'DurationAdjustment'
-                        );
-                        $managerApprovedBy = $matchingManager->id;
-                    }
-                    $newPrice = $oldPrice + $feeDelta;
-                } else {
-                    $newPrice = $serverPrice;
-                    $feeDelta = $serverDelta;
-                }
-
-                $targetItem->update([
-                    'duration_value' => $newAddonHours,
-                    'unit_price' => $newPrice,
-                ]);
-
-                // Recalculate addon_subtotal
-                $newAddonSubtotal = (float)$booking->items()->where('item_type', 'addon')->sum('unit_price');
-                $booking->addon_subtotal = $newAddonSubtotal;
-            } else {
-                // --- TARGET: PRIMARY DEVICE (SHIFTS BOOKING RETURN TIME) ---
-                $currentBookingHours = (int)$booking->duration_hours;
-                $newBookingHours = $currentBookingHours + $signedDelta;
-
-                if ($newBookingHours < 1) {
-                    throw ValidationException::withMessages([
-                        'hours_delta' => ["Durasi rental tidak boleh kurang dari 1 jam (Durasi saat ini: {$currentBookingHours} jam)."],
-                    ]);
-                }
-
-                if ($direction === 'decrease') {
-                    $newEndAt = (clone $previousEndAt)->subHours($hoursDelta);
-                    if ($booking->status === 'rented' && $newEndAt->lt(Carbon::now())) {
-                        throw ValidationException::withMessages([
-                            'hours_delta' => [
-                                "Pengurangan durasi menghasilkan batas waktu di masa lalu ({$newEndAt->format('d M Y, H:i')}). " .
-                                "Untuk pengembalian unit sebelum jadwal, silakan gunakan menu Pengembalian Unit."
-                            ],
-                        ]);
-                    }
-                } else {
-                    $newEndAt = (clone $previousEndAt)->addHours($hoursDelta);
-
-                    // Forward Collision Check
-                    $activeItems = $booking->activeItems->isNotEmpty() ? $booking->activeItems : $booking->items;
-                    $assetIds = $activeItems->pluck('asset_id')->toArray();
-                    $collision = Booking::where('id', '!=', $booking->id)
-                        ->whereIn('status', ['booked', 'reserved', 'confirmed', 'rented', 'active'])
-                        ->whereHas('items', function ($iq) use ($assetIds) {
-                            $iq->whereIn('asset_id', $assetIds)
-                               ->where(function ($sq) {
-                                   $sq->whereNull('status')->orWhere('status', 'active');
-                               });
-                        })
-                        ->where(function ($tq) use ($previousEndAt, $newEndAt) {
-                            $tq->where('start_at', '<', $newEndAt)
-                               ->where('end_at', '>', $previousEndAt);
-                        })
-                        ->first();
-
-                    if ($collision) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => "Tidak dapat memperpanjang sewa. Perangkat telah dipesan untuk jadwal berikutnya (Booking: {$collision->booking_code}).",
-                        ], 422);
-                    }
-                }
-
-                $oldPrimarySubtotal = (float)$booking->primary_subtotal;
-                $serverPrimarySubtotal = $this->pricingService->calculateItemPriceForDuration($targetModel, $newBookingHours);
-                $serverPrimaryDelta = $serverPrimarySubtotal - $oldPrimarySubtotal;
-                $standalonePrimaryDelta = $this->pricingService->calculateItemPriceForDuration($targetModel, $hoursDelta);
-
-                if ($direction === 'increase' && ($request->filled('extension_subtotal') || $request->filled('additional_fee'))) {
-                    $feeDelta = $request->filled('extension_subtotal')
-                        ? (float) $request->input('extension_subtotal')
-                        : (float) $request->input('additional_fee');
-                    if (
-                        !$hasVoucherInput &&
-                        abs($feeDelta - $serverPrimaryDelta) > 0.01 &&
-                        abs($feeDelta - $standalonePrimaryDelta) > 0.01
-                    ) {
-                        $matchingManager = ManagerPinVerificationService::verify(
-                            $user,
-                            $validated['manager_pin'] ?? null,
-                            $businessId ? (int)$businessId : null,
-                            (int)$booking->affiliate_id,
-                            'Override nominal biaya perpanjangan durasi memerlukan otorisasi PIN Manager.',
-                            $request->ip(),
-                            'DurationAdjustment'
-                        );
-                        $managerApprovedBy = $matchingManager->id;
-                    }
-                    $newPrimarySubtotal = $oldPrimarySubtotal + $feeDelta;
-                } else {
-                    $newPrimarySubtotal = $serverPrimarySubtotal;
-                }
-
-                $targetItem->update([
-                    'duration_value' => $newBookingHours,
-                    'unit_price' => $newPrimarySubtotal,
-                ]);
-
-                $booking->primary_subtotal = $newPrimarySubtotal;
-                $booking->duration_hours = $newBookingHours;
-                $booking->end_at = $newEndAt;
-
-                // Cap attached add-ons if primary device was reduced below their duration
-                if ($direction === 'decrease') {
-                    foreach ($booking->items->where('item_type', 'addon') as $addonItem) {
-                        if ($addonItem->duration_value > $newBookingHours) {
-                            $newAddonPrice = $this->pricingService->calculateItemPriceForDuration($addonItem->asset->model, $newBookingHours);
-                            $addonItem->update([
-                                'duration_value' => $newBookingHours,
-                                'unit_price' => $newAddonPrice,
-                            ]);
-                        }
-                    }
-                    $booking->addon_subtotal = (float)$booking->items()->where('item_type', 'addon')->sum('unit_price');
-                }
-
-                $newTotalSubtotal = (float)$booking->primary_subtotal + (float)$booking->addon_subtotal;
-                if (!($direction === 'increase' && ($request->filled('extension_subtotal') || $request->filled('additional_fee')))) {
-                    $feeDelta = $newTotalSubtotal - (float)$booking->subtotal_amount;
-                }
-            }
-
-            // Extension Voucher Validation & Atomic Accounting (applies strictly to extension_subtotal)
-            $voucher = null;
-            $extensionSubtotal = $direction === 'increase' ? max(0.0, round($feeDelta, 2)) : null;
-            $extensionDiscountAmount = 0.00;
-            $netExtensionAmount = $direction === 'increase' ? $extensionSubtotal : null;
-
-            if ($direction === 'increase' && $hasVoucherInput) {
-                $voucherResult = $this->voucherService->validateVoucher(
-                    $request->input('voucher_code'),
-                    (float) $extensionSubtotal,
-                    $booking->customer_id ? (int) $booking->customer_id : null,
-                    $booking->affiliate_id ? (int) $booking->affiliate_id : null,
-                    $booking->business_id ? (int) $booking->business_id : ($businessId ? (int) $businessId : null),
-                    $request->filled('voucher_id') ? (int) $request->input('voucher_id') : null,
-                    true
+        return IdempotencyService::execute(
+            $request,
+            $contextBizId ? (int) $contextBizId : null,
+            'booking.adjust_duration',
+            function () use ($request, $validated, $id, $idempotencyKey, $contextBizId): JsonResponse {
+                $result = $this->bookingService->adjustBookingDuration(
+                    $id,
+                    $request->all(),
+                    $validated,
+                    $request->user(),
+                    $contextBizId ? (int) $contextBizId : null,
+                    $idempotencyKey,
+                    $request->header('X-Branch-Id'),
+                    $request->ip()
                 );
-                $voucher = Voucher::withoutGlobalScopes()->lockForUpdate()->findOrFail($voucherResult['voucher_id']);
-                $extensionDiscountAmount = (float) $voucherResult['calculated_discount'];
-                $netExtensionAmount = max(0.0, round((float) $extensionSubtotal - $extensionDiscountAmount, 2));
 
-                $voucher->increment('usage_count');
-                if ($booking->customer_id) {
-                    VoucherUsage::create([
-                        'voucher_id' => $voucher->id,
-                        'booking_id' => $booking->id,
-                        'customer_id' => $booking->customer_id,
-                        'discount_amount' => $extensionDiscountAmount,
-                        'used_at' => Carbon::now(),
-                    ]);
-                }
-
-                $booking->discount_amount = (float) $booking->discount_amount + $extensionDiscountAmount;
-                if (!$booking->voucher_id) {
-                    $booking->voucher_id = $voucher->id;
-                }
+                return response()->json($result['payload'], $result['status']);
             }
-
-            $effectiveFeeDelta = $direction === 'increase' ? (float) $netExtensionAmount : $feeDelta;
-
-            // Recalculate Subtotal & Total Bill
-            $previousTotalBill = (float)$booking->total_bill;
-            $newSubtotal = (float)$booking->primary_subtotal + (float)$booking->addon_subtotal;
-            $newTotalBill = max(0, $newSubtotal - (float)$booking->discount_amount + (float)$booking->deposit_fee);
-            $booking->subtotal_amount = $newSubtotal;
-            $booking->total_bill = $newTotalBill;
-
-            // Enforce Manager PIN whenever duration decrease reduces total_bill
-            if ($direction === 'decrease' && $newTotalBill < $previousTotalBill) {
-                $matchingManager = ManagerPinVerificationService::verify(
-                    $user,
-                    $validated['manager_pin'] ?? null,
-                    $businessId ? (int)$businessId : null,
-                    (int)$booking->affiliate_id,
-                    'Pengurangan durasi yang menurunkan total tagihan memerlukan otorisasi PIN Manager.',
-                    $request->ip(),
-                    'DurationAdjustment'
-                );
-                $managerApprovedBy = $matchingManager->id;
-            }
-
-            // Audit Net Payments Received
-            $inflowPaid = (float)$booking->payments()
-                ->whereIn('type', ['dp', 'settlement', 'extension', 'exchange'])
-                ->where(fn($q) => $q->whereNull('status')->orWhere('status', 'completed'))
-                ->sum('amount');
-            $outflowRefunds = (float)$booking->payments()
-                ->where('type', 'refund')
-                ->where(fn($q) => $q->whereNull('status')->orWhere('status', 'completed'))
-                ->sum('amount');
-            $alreadyPaidNet = max(0, $inflowPaid - $outflowRefunds);
-
-            $paymentTx = null;
-
-            if ($effectiveFeeDelta > 0) {
-                // Additional Payment Needed (Price Increased)
-                if ($request->filled('payment_method_id') || $request->filled('payment_method') || $request->filled('payment_channel')) {
-                    $paymentMethod = PaymentMethod::resolveFromInput(
-                        $request->input('payment_method_id'),
-                        $request->input('payment_method'),
-                        $request->input('payment_channel')
-                    );
-                    if (!$paymentMethod) {
-                        throw ValidationException::withMessages([
-                            'payment_method_id' => ['Metode pembayaran tidak valid atau tidak ditemukan.'],
-                        ]);
-                    }
-                    $isCash = strtoupper($paymentMethod->code) === 'CASH' || stripos($paymentMethod->name, 'tunai') !== false;
-
-                    $branchId = (int)($booking->affiliate_id ?? $request->header('X-Branch-Id') ?? $user->affiliate_id);
-
-                    // Enforce business & branch payment method availability
-                    $business = Business::find($booking->business_id);
-                    if ($business && $paymentMethod && !$business->isPaymentMethodEnabled($paymentMethod, $branchId)) {
-                        throw ValidationException::withMessages([
-                            'payment_method_id' => ["Metode pembayaran {$paymentMethod->name} sedang dinonaktifkan oleh pemilik usaha."],
-                        ]);
-                    }
-
-                    $activeShift = ShiftEnforcementService::requireActiveShift(
-                        $branchId,
-                        $user,
-                        $isCash,
-                        'memproses biaya penambahan durasi sewa di kasir'
-                    );
-
-                    if ($isCash) {
-                        $cashReceived = (float)($request->cash_received ?? $effectiveFeeDelta);
-                        if ($cashReceived < $effectiveFeeDelta) {
-                            throw ValidationException::withMessages([
-                                'cash_received' => ['Uang tunai yang diterima kurang dari biaya penambahan durasi.'],
-                            ]);
-                        }
-                        $cashChange = max(0, $cashReceived - $effectiveFeeDelta);
-                    } else {
-                        $cashReceived = $effectiveFeeDelta;
-                        $cashChange = 0.00;
-                    }
-
-                    $datePrefix = Carbon::now()->format('ymd');
-                    $countToday = PaymentTransaction::withoutGlobalScopes()
-                        ->where('business_id', $booking->business_id ?? $user->business_id)
-                        ->whereDate('transacted_at', Carbon::today())
-                        ->count() + 1;
-                    $randomSuffix = strtoupper(\Illuminate\Support\Str::random(3));
-                    $txCode = sprintf('TX-EXT-%s-%04d-%s', $datePrefix, $countToday, $randomSuffix);
-                    $receiptNumber = sprintf('REC-EXT-%s-%s-%s', $booking->affiliate->code ?? 'PST', $datePrefix, strtoupper(\Illuminate\Support\Str::random(4)));
-
-                    $paymentTx = PaymentTransaction::create([
-                        'business_id' => $booking->business_id ?? $user->business_id,
-                        'branch_id' => $booking->affiliate_id,
-                        'shift_id' => $activeShift->id,
-                        'status' => 'completed',
-                        'transaction_code' => $txCode,
-                        'receipt_number' => $receiptNumber,
-                        'idempotency_key' => $idempotencyKey,
-                        'booking_id' => $booking->id,
-                        'payment_method_id' => $paymentMethod->id,
-                        'processed_by' => $user->id,
-                        'type' => 'extension',
-                        'direction' => 'inflow',
-                        'amount' => $effectiveFeeDelta,
-                        'voucher_id' => $voucher?->id,
-                        'voucher_code' => $voucher?->code,
-                        'extension_subtotal' => $extensionSubtotal,
-                        'discount_amount' => $extensionDiscountAmount,
-                        'net_extension_amount' => $netExtensionAmount,
-                        'cash_received' => $cashReceived,
-                        'cash_change' => $cashChange,
-                        'notes' => $request->notes ?? "Pembayaran penambahan durasi {$hoursDelta} jam",
-                        'transacted_at' => Carbon::now(),
-                    ]);
-                }
-            } elseif ($effectiveFeeDelta < 0) {
-                // Price Decreased -> Check if Overpayment / Refund is Produced
-                if ($alreadyPaidNet > $newTotalBill) {
-                    $refundAmount = $alreadyPaidNet - $newTotalBill;
-
-                    $branchId = (int)($booking->affiliate_id ?? $request->header('X-Branch-Id') ?? $user->affiliate_id);
-
-                    // Resolve payment method for refund
-                    $paymentMethodId = $request->payment_method_id ?? $booking->payments()->where('direction', 'inflow')->latest('id')->value('payment_method_id') ?? 1;
-                    $paymentMethod = PaymentMethod::find($paymentMethodId) ?? PaymentMethod::first();
-
-                    // Enforce business & branch payment method availability
-                    $business = Business::find($booking->business_id);
-                    if ($business && $paymentMethod && !$business->isPaymentMethodEnabled($paymentMethod, $branchId)) {
-                        throw ValidationException::withMessages([
-                            'payment_method_id' => ["Metode pembayaran {$paymentMethod->name} sedang dinonaktifkan oleh pemilik usaha."],
-                        ]);
-                    }
-
-                    $activeShift = ShiftEnforcementService::requireActiveShift(
-                        $branchId,
-                        $user,
-                        true,
-                        'mengeluarkan pengembalian dana (refund) dari laci kasir'
-                    );
-
-                    // Record Outflow Refund PaymentTransaction
-                    $datePrefix = Carbon::now()->format('ymd');
-                    $countToday = PaymentTransaction::withoutGlobalScopes()
-                        ->where('business_id', $booking->business_id ?? $user->business_id)
-                        ->whereDate('transacted_at', Carbon::today())
-                        ->count() + 1;
-                    $randomSuffix = strtoupper(\Illuminate\Support\Str::random(3));
-                    $txCode = sprintf('TX-REF-%s-%04d-%s', $datePrefix, $countToday, $randomSuffix);
-                    $receiptNumber = sprintf('REC-REF-%s-%s-%s', $booking->affiliate->code ?? 'PST', $datePrefix, strtoupper(\Illuminate\Support\Str::random(4)));
-                    $latestPaymentId = $booking->payments()->where('direction', 'inflow')->latest('id')->value('id');
-
-                    $paymentMethodId = $request->payment_method_id ?? $booking->payments()->where('direction', 'inflow')->latest('id')->value('payment_method_id') ?? 1;
-
-                    $paymentTx = PaymentTransaction::create([
-                        'business_id' => $booking->business_id ?? $user->business_id,
-                        'branch_id' => $booking->affiliate_id,
-                        'shift_id' => $activeShift->id,
-                        'status' => 'completed',
-                        'transaction_code' => $txCode,
-                        'receipt_number' => $receiptNumber,
-                        'idempotency_key' => $idempotencyKey,
-                        'booking_id' => $booking->id,
-                        'payment_method_id' => $paymentMethodId,
-                        'processed_by' => $user->id,
-                        'reversal_of_id' => $latestPaymentId,
-                        'type' => 'refund',
-                        'direction' => 'outflow',
-                        'amount' => $refundAmount,
-                        'cash_received' => 0.00,
-                        'cash_change' => 0.00,
-                        'notes' => $request->reason ?? "Pengembalian dana pengurangan durasi {$hoursDelta} jam",
-                        'transacted_at' => Carbon::now(),
-                    ]);
-                }
-            }
-
-            $booking->recalculateFinancials();
-
-            // Record Extension/Adjustment History
-            $extension = RentalExtension::create([
-                'booking_id' => $booking->id,
-                'booking_item_id' => $isTargetAddon ? $targetItem->id : null,
-                'extended_by' => $user->id,
-                'adjustment_type' => $direction,
-                'hours_delta' => $signedDelta,
-                'fee_delta' => $effectiveFeeDelta,
-                'reason' => $validated['reason'] ?? null,
-                'manager_approved_by' => $managerApprovedBy,
-                'previous_end_at' => $previousEndAt,
-                'new_end_at' => $newEndAt,
-                'additional_hours' => abs($signedDelta),
-                'additional_fee' => max(0, $effectiveFeeDelta),
-                'voucher_id' => $voucher?->id,
-                'voucher_code' => $voucher?->code,
-                'extension_subtotal' => $extensionSubtotal,
-                'discount_amount' => $extensionDiscountAmount,
-                'net_extension_amount' => $netExtensionAmount,
-            ]);
-
-            // Immutable Audit Log
-            AuditLogService::log(
-                $user,
-                $direction === 'increase' ? 'booking.duration_increased' : 'booking.duration_reduced',
-                'RentalExtension',
-                $extension->id,
-                [
-                    'booking_code' => $booking->booking_code,
-                    'target' => $isTargetAddon ? 'addon' : 'primary',
-                    'item_name' => $targetModel->name,
-                    'hours_delta' => $signedDelta,
-                    'extension_subtotal' => $extensionSubtotal,
-                    'discount_amount' => $extensionDiscountAmount,
-                    'net_extension_amount' => $netExtensionAmount,
-                    'voucher_code' => $voucher?->code,
-                    'fee_delta' => $effectiveFeeDelta,
-                    'new_total_bill' => $newTotalBill,
-                    'new_end_at' => $newEndAt->toDateTimeString(),
-                    'refund_issued' => $paymentTx?->type === 'refund',
-                    'manager_approved_by' => $managerApprovedBy,
-                ],
-                [
-                    'previous_end_at' => $previousEndAt->toDateTimeString(),
-                ],
-                $request->ip(),
-                $booking->affiliate_id
-            );
-
-            $actionText = ($direction === 'increase') ? 'ditambah' : 'dikurangi';
-            $targetText = $isTargetAddon ? "add-on {$targetModel->name}" : "perangkat utama {$targetModel->name}";
-
-            return response()->json([
-                'success' => true,
-                'message' => "Durasi sewa {$targetText} berhasil {$actionText} {$hoursDelta} jam.",
-                'data' => [
-                    'booking' => $booking->fresh(['items.asset.model.category', 'extensions', 'payments.paymentMethod']),
-                    'adjustment' => $extension,
-                    'extension' => $extension,
-                    'payment' => $paymentTx,
-                    'voucher_id' => $voucher?->id,
-                    'voucher_code' => $voucher?->code,
-                    'extension_subtotal' => $extensionSubtotal,
-                    'discount_amount' => $extensionDiscountAmount,
-                    'net_extension_amount' => $netExtensionAmount,
-                    'fee_delta' => $effectiveFeeDelta,
-                    'new_end_at' => $newEndAt->toIso8601String(),
-                ],
-            ]);
-        });
+        );
     }
 
     /**
@@ -1641,9 +735,23 @@ class BookingController extends Controller
             $request->input('reported_issue_category')
         );
 
-        $result = $this->exchangeService->executeExchange($booking, $payload, $request->user());
+        $idempotencyKey = $request->header('X-Idempotency-Key') ?? $request->input('idempotency_key');
+        if (!empty($idempotencyKey)) {
+            $payload['idempotency_key'] = (string) $idempotencyKey;
+        }
 
-        return response()->json($result);
+        $businessId = app(\App\Tenancy\TenantContext::class)->getBusinessId() ?? $booking->business_id;
+
+        return IdempotencyService::execute(
+            $request,
+            $businessId ? (int) $businessId : null,
+            "booking.exchange:{$booking->id}",
+            function () use ($booking, $payload, $request): JsonResponse {
+                $result = $this->exchangeService->executeExchange($booking, $payload, $request->user());
+
+                return response()->json($result);
+            }
+        );
     }
 
     /**

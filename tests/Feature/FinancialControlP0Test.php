@@ -17,10 +17,12 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class FinancialControlP0Test extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Business $business;
@@ -131,6 +133,7 @@ class FinancialControlP0Test extends TestCase
         ]);
 
         $this->model = AssetModel::create([
+            'business_id' => $this->business->id,
             'category_id' => $cat->id,
             'brand' => 'Apple',
             'name' => 'iPhone 15 Pro Max',
@@ -150,6 +153,8 @@ class FinancialControlP0Test extends TestCase
 
     public function test_return_inspection_records_deposit_refund_transaction(): void
     {
+        $this->openShiftFor($this->business, $this->branchMataram, $this->cashierMataram);
+
         $customer = Customer::create([
             'business_id' => $this->business->id,
             'name' => 'Rian Hidayat',
@@ -192,7 +197,7 @@ class FinancialControlP0Test extends TestCase
             'unit_price' => 350000.00,
         ]);
 
-        // Customer initially paid 550.000
+        // Customer initially paid 550.000: 350k rental + 200k security deposit
         PaymentTransaction::create([
             'business_id' => $this->business->id,
             'branch_id' => $this->branchMataram->id,
@@ -204,8 +209,25 @@ class FinancialControlP0Test extends TestCase
             'type' => 'settlement',
             'status' => 'completed',
             'direction' => 'inflow',
-            'amount' => 550000.00,
-            'cash_received' => 550000.00,
+            'amount' => 350000.00,
+            'cash_received' => 350000.00,
+            'cash_change' => 0.00,
+            'transacted_at' => (clone $now)->subHours(24),
+        ]);
+
+        PaymentTransaction::create([
+            'business_id' => $this->business->id,
+            'branch_id' => $this->branchMataram->id,
+            'transaction_code' => 'TX-DEPOSIT-001',
+            'receipt_number' => 'REC-DEPOSIT-001',
+            'booking_id' => $booking->id,
+            'payment_method_id' => $this->cashMethod->id,
+            'processed_by' => $this->cashierMataram->id,
+            'type' => 'deposit',
+            'status' => 'completed',
+            'direction' => 'inflow',
+            'amount' => 200000.00,
+            'cash_received' => 200000.00,
             'cash_change' => 0.00,
             'transacted_at' => (clone $now)->subHours(24),
         ]);

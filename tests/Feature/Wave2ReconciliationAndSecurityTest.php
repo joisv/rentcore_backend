@@ -80,6 +80,7 @@ class Wave2ReconciliationAndSecurityTest extends TestCase
             'business_id' => $this->business->id,
             'user_id' => $this->owner->id,
             'role' => 'owner',
+            'manager_override_pin' => Hash::make('123456'),
             'is_active' => true,
         ]);
 
@@ -309,8 +310,8 @@ class Wave2ReconciliationAndSecurityTest extends TestCase
             ->assertOk();
 
         $this->assertEquals(700000.0, (float) $summaryRes->json('data.cash_reconciliation.opening_cash_float'));
-        // Expected drawer = 700k float + 100k cash tx - (50k + 25k + 10k) disbursed shift cash expenses = 715k
-        $this->assertEquals(715000.0, (float) $summaryRes->json('data.cash_reconciliation.expected_cash_in_drawer'));
+        // Expected drawer = 700k float + 0 shift-scoped cash tx (orphaned shift_id=null excluded) - (50k + 25k + 10k) disbursed shift cash expenses = 615k
+        $this->assertEquals(615000.0, (float) $summaryRes->json('data.cash_reconciliation.expected_cash_in_drawer'));
     }
 
     public function test_security_deposit_excluded_from_net_revenue_but_included_in_cash_drawer_balance(): void

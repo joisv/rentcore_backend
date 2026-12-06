@@ -8,7 +8,7 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-Schedule::command('rentcore:check-overdue-rentals --grace-minutes=60')->everyFifteenMinutes();
-Schedule::command('bookings:process-no-show')->everyFiveMinutes();
-Schedule::command('bookings:process-late-pickups')->everyFiveMinutes();
+Schedule::command('rentcore:check-overdue-rentals --grace-minutes=60')->everyFifteenMinutes()->withoutOverlapping();
+Schedule::command('bookings:process-no-show')->everyFiveMinutes()->withoutOverlapping();
+Schedule::command('bookings:process-late-pickups')->everyFiveMinutes()->withoutOverlapping();
 

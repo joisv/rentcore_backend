@@ -90,6 +90,7 @@ class SecurityPolicyAndAuditLogTest extends TestCase
             'business_id' => $this->business->id,
             'user_id' => $this->manager1->id,
             'role' => 'admin',
+            'manager_override_pin' => Hash::make('111111'),
             'is_active' => true,
         ]);
 
@@ -113,6 +114,7 @@ class SecurityPolicyAndAuditLogTest extends TestCase
             'business_id' => $this->business->id,
             'user_id' => $this->manager2->id,
             'role' => 'admin',
+            'manager_override_pin' => Hash::make('222222'),
             'is_active' => true,
         ]);
 

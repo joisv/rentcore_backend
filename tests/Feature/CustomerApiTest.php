@@ -9,14 +9,17 @@ use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class CustomerApiTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Affiliate $affiliate;
     protected User $staff;
+    protected \App\Models\Business $business;
 
     protected function setUp(): void
     {
@@ -39,11 +42,14 @@ class CustomerApiTest extends TestCase
             'role' => 'staff',
             'is_active' => true,
         ]);
+
+        $this->business = $this->provisionTenantFor($this->affiliate, $this->staff);
     }
 
     public function test_can_search_and_lookup_customer_by_phone(): void
     {
         $customer = Customer::create([
+            'business_id' => $this->business->id,
             'name' => 'Budi Santoso',
             'phone' => '081234567890',
             'email' => 'budi@example.com',
@@ -77,6 +83,7 @@ class CustomerApiTest extends TestCase
     public function test_can_lookup_customer_by_nik(): void
     {
         $customer = Customer::create([
+            'business_id' => $this->business->id,
             'name' => 'Siti Rahma',
             'phone' => '089876543210',
             'email' => 'siti@example.com',
@@ -139,6 +146,7 @@ class CustomerApiTest extends TestCase
     public function test_can_upload_customer_identity_document(): void
     {
         $customer = Customer::create([
+            'business_id' => $this->business->id,
             'name' => 'Dewi Lestari',
             'phone' => '087711223344',
         ]);
@@ -173,6 +181,7 @@ class CustomerApiTest extends TestCase
     public function test_can_toggle_customer_blacklist(): void
     {
         $customer = Customer::create([
+            'business_id' => $this->business->id,
             'name' => 'Oknum Rental',
             'phone' => '081199998888',
             'is_blacklisted' => false,

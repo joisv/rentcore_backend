@@ -119,7 +119,7 @@ class CashierController extends Controller
             'payment_method' => 'nullable|string|max:50',
             'payment_channel' => 'nullable|string|max:50',
             'payment_type' => 'nullable|in:settlement,penalty,dp,extension',
-            'amount' => 'nullable|numeric|min:0',
+            'amount' => 'nullable|numeric|gt:0',
             'cash_received' => 'nullable|numeric|min:0',
             'notes' => 'nullable|string|max:255',
             'external_reference' => 'nullable|string|max:100',
@@ -207,7 +207,7 @@ class CashierController extends Controller
             $request,
             $effectiveBizId ? (int) $effectiveBizId : null,
             'cashier.pay',
-            function () use ($booking, $paymentMethod, $isCash, $type, $request, $user, $idempotencyKey): JsonResponse {
+            function () use ($booking, $paymentMethod, $isCash, $type, $request, $user, $idempotencyKey, $tenantContext): JsonResponse {
         if ($idempotencyKey) {
             $existingTx = PaymentTransaction::where('business_id', $booking->business_id ?? $user->business_id)
                 ->where('idempotency_key', $idempotencyKey)
@@ -255,6 +255,12 @@ class CashierController extends Controller
                 ->lockForUpdate()
                 ->first();
 
+            if (in_array($lockedBooking->status, ['cancelled', 'no_show', 'expired'], true)) {
+                throw ValidationException::withMessages([
+                    'booking' => ["Pembayaran tidak dapat diproses untuk booking berstatus '{$lockedBooking->status}'."],
+                ]);
+            }
+
             if (
                 $request->boolean('is_handover_settlement') &&
                 $request->boolean('start_now') &&
@@ -267,15 +273,10 @@ class CashierController extends Controller
             }
 
             if ($type === 'settlement' || $type === 'extension' || $type === 'dp') {
-                $alreadyPaid = (float)$lockedBooking->payments()
-                    ->whereIn('type', ['dp', 'settlement', 'extension', 'exchange', 'deposit'])
-                    ->where(function ($q) {
-                        $q->whereNull('status')->orWhere('status', '!=', 'void');
-                    })
-                    ->sum('amount');
-                $remainingDue = max(0, (float)$lockedBooking->total_bill - $alreadyPaid);
+                $alreadyPaid = $lockedBooking->netPaidAmount();
+                $remainingDue = max(0.0, round((float)$lockedBooking->total_bill - $alreadyPaid, 2));
 
-                if ($remainingDue <= 0 && $lockedBooking->payment_status === 'paid') {
+                if ($remainingDue <= 0) {
                     throw ValidationException::withMessages([
                         'booking' => ['Transaksi sewa ini sudah lunas sebelumnya.'],
                     ]);
@@ -308,6 +309,12 @@ class CashierController extends Controller
                 $amountToPay = (float)($request->amount ?? $lockedBooking->total_bill);
             }
 
+            if ($amountToPay <= 0) {
+                throw ValidationException::withMessages([
+                    'amount' => ['Nominal pembayaran harus lebih dari Rp 0.'],
+                ]);
+            }
+
             // Cash validation & change calculation
             if ($isCash) {
                 if (!isset($request->cash_received)) {
@@ -330,11 +337,8 @@ class CashierController extends Controller
                 $cashChange = 0.00;
             }
 
-            $datePrefix = Carbon::now()->format('ymd');
-            $txEntropy = strtoupper(\Illuminate\Support\Str::random(4));
-            $txBusinessId = $booking->business_id ?? $user->business_id;
-            $txCount = (int)PaymentTransaction::where('business_id', $txBusinessId)->count() + 1;
-            $txCode = sprintf('TX-%s-%04d-%s', $datePrefix, $txCount, $txEntropy);
+            $datePrefix = TimezoneService::businessDatePrefix($booking->business);
+            $txCode = sprintf('TX-%s-%s', $datePrefix, strtoupper(substr((string) \Illuminate\Support\Str::ulid(), -8)));
             $receiptNumber = sprintf('REC-%s-%s-%s', $booking->affiliate->code ?? 'PST', $datePrefix, strtoupper(\Illuminate\Support\Str::random(6)));
 
             $recordedDeposit = (float)$lockedBooking->payments()
@@ -372,12 +376,11 @@ class CashierController extends Controller
             }
 
             if ($depositAmount > 0) {
-                $depTxCount = (int)PaymentTransaction::where('business_id', $txBusinessId)->count() + 1;
                 $depTx = PaymentTransaction::create([
                     'business_id' => $booking->business_id ?? $user->business_id,
                     'branch_id' => $cashierBranchId ?: null,
                     'shift_id' => $activeShift?->id,
-                    'transaction_code' => sprintf('TX-DEP-%s-%04d-%s', $datePrefix, $depTxCount, strtoupper(\Illuminate\Support\Str::random(4))),
+                    'transaction_code' => sprintf('TX-DEP-%s-%s', $datePrefix, strtoupper(substr((string) \Illuminate\Support\Str::ulid(), -8))),
                     'receipt_number' => sprintf('REC-DEP-%s-%s-%s', $booking->affiliate->code ?? 'PST', $datePrefix, strtoupper(\Illuminate\Support\Str::random(6))),
                     'idempotency_key' => $paymentTx ? null : $idempotencyKey,
                     'booking_id' => $booking->id,
@@ -398,12 +401,7 @@ class CashierController extends Controller
             // Update booking payment status
             $handoverCompleted = false;
             if ($type === 'settlement' || $type === 'extension' || $type === 'dp') {
-                $newTotalPaid = (float)$lockedBooking->payments()
-                    ->whereIn('type', ['dp', 'settlement', 'extension', 'exchange', 'deposit'])
-                    ->where(function ($q) {
-                        $q->whereNull('status')->orWhere('status', '!=', 'void');
-                    })
-                    ->sum('amount');
+                $newTotalPaid = $lockedBooking->netPaidAmount();
                 $newPaymentStatus = ($newTotalPaid >= (float)$lockedBooking->total_bill) ? 'paid' : ($newTotalPaid > 0 ? 'partial' : 'unpaid');
                 $lockedBooking->update([
                     'payment_status' => $newPaymentStatus,
@@ -443,12 +441,7 @@ class CashierController extends Controller
                     })
                     ->sum('amount');
                 $totalPenaltyDue = (float)($lockedBooking->returnInspection?->total_penalty ?? 0.0);
-                $isRentalSettled = ((float)$lockedBooking->payments()
-                    ->whereIn('type', ['dp', 'settlement', 'extension', 'exchange', 'deposit'])
-                    ->where(function ($q) {
-                        $q->whereNull('status')->orWhere('status', '!=', 'void');
-                    })
-                    ->sum('amount')) >= (float)$lockedBooking->total_bill;
+                $isRentalSettled = $lockedBooking->netPaidAmount() >= (float)$lockedBooking->total_bill;
                 if ($isRentalSettled && $totalPenaltyPaid >= $totalPenaltyDue) {
                     $lockedBooking->update(['payment_status' => 'paid']);
                 }
@@ -642,69 +635,16 @@ class CashierController extends Controller
         $isOwner = $member ? $member->isOwner() : ($isSuperAdmin || ($user && $user->isPlatformAdmin()));
         $canAccessConsolidated = $tenantContext->canAccessConsolidated() || $isOwner || $isSuperAdmin;
 
-        // Resolve requested branch from query parameter or header
-        $isAllBranches = $request->boolean('all_branches')
-            || $request->get('branch_id') === 'all'
-            || $request->get('branch_id') === '-1';
-
-        $rawBranchId = $isAllBranches ? null : ($request->get('branch_id') ?? $request->get('affiliate_id') ?? $request->header('X-Branch-Id'));
-        $requestedBranchId = ($rawBranchId !== null && $rawBranchId !== '' && $rawBranchId !== 'all') ? (int)$rawBranchId : null;
-        $targetBranchId = null;
-
-        // Authorize branch scope
-        if (!$canAccessConsolidated) {
-            $allowedBranches = $user ? $user->getBranchIdsForBusiness($businessId) : [];
-            if (empty($allowedBranches) && $user && $user->affiliate_id) {
-                $allowedBranches = [(int)$user->affiliate_id];
-            }
-
-            if ($isAllBranches) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat laporan konsolidasi seluruh cabang.',
-                    'code' => 'BRANCH_ACCESS_DENIED',
-                ], 403);
-            }
-
-            if ($requestedBranchId !== null) {
-                if (!in_array($requestedBranchId, $allowedBranches, true)) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Akses cabang ditolak. Anda tidak berwenang melihat laporan closing cabang lain.',
-                        'code' => 'BRANCH_ACCESS_DENIED',
-                    ], 403);
-                }
-                $targetBranchId = $requestedBranchId;
-            } else {
-                $targetBranchId = !empty($allowedBranches) ? $allowedBranches[0] : ($user && $user->affiliate_id ? (int)$user->affiliate_id : null);
-            }
-        } else {
-            // Business Owner / Platform Admin / Central Staff: specific branch or consolidated (null)
-            if (!$isAllBranches && $requestedBranchId !== null) {
-                if ($businessId) {
-                    $branchValid = \App\Models\Affiliate::where('id', $requestedBranchId)
-                        ->where('business_id', $businessId)
-                        ->where('is_active', true)
-                        ->exists();
-
-                    if (!$branchValid) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => 'Cabang tidak valid untuk bisnis rental ini.',
-                            'code' => 'INVALID_BRANCH',
-                        ], 422);
-                    }
-                }
-                $targetBranchId = $requestedBranchId;
-            } else {
-                // Explicit all_branches or no branch specified by authorized central/owner
-                if (!$isAllBranches && !$businessId && $user && $user->affiliate_id && !$isSuperAdmin) {
-                    $targetBranchId = (int)$user->affiliate_id;
-                } else {
-                    $targetBranchId = null; // Consolidated
-                }
-            }
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            $canAccessConsolidated
+        );
+        if ($scope['error']) {
+            return $scope['error'];
         }
+
+        $targetBranchId = $scope['branch_id'];
 
         $baseQuery = PaymentTransaction::whereBetween('payment_transactions.transacted_at', [$start, $end]);
 
@@ -729,27 +669,22 @@ class CashierController extends Controller
 
         $totalTransactions = (clone $baseQuery)->count();
 
-        // Lightweight selection for summary metrics: loads only necessary scalar columns
-        // Avoiding hydration of thousands of deep booking.items.asset.model relationships
-        $txSummaryList = (clone $baseQuery)
-            ->select([
-                'payment_transactions.id',
-                'payment_transactions.amount',
-                'payment_transactions.type',
-                'payment_transactions.status',
-                'payment_transactions.direction',
-                'payment_transactions.payment_method_id',
-                'payment_transactions.branch_id',
-                'payment_transactions.booking_id',
-            ])
-            ->with([
-                'paymentMethod:id,name,code',
-                'booking' => fn($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class)->select(['id', 'affiliate_id']),
-            ])
-            ->get();
+        // Aggregate in SQL so a busy month does not hydrate every transaction row.
+        $aggregateQuery = (clone $baseQuery)->where(function ($q) {
+            $q->whereNull('payment_transactions.status')
+              ->orWhere('payment_transactions.status', '!=', 'void');
+        });
 
-        $breakdown = [];
-        $totalRevenue = 0.00;
+        $revenueExpr = "CASE
+            WHEN payment_transactions.type IN ('deposit', 'deposit_refund') THEN 0
+            WHEN payment_transactions.type = 'refund' OR payment_transactions.direction = 'outflow' THEN -payment_transactions.amount
+            ELSE payment_transactions.amount
+        END";
+
+        $totals = (clone $aggregateQuery)
+            ->selectRaw("COUNT(*) as total_count, COALESCE(SUM({$revenueExpr}), 0) as total_revenue")
+            ->first();
+        $totalRevenue = (float) ($totals->total_revenue ?? 0);
 
         $branchStats = [];
         if ($businessId) {
@@ -777,119 +712,102 @@ class CashierController extends Controller
             'refund' => ['label' => 'Pengembalian Dana / Titipan Jaminan (Refund)', 'count' => 0, 'total' => 0.00],
         ];
 
-        // Pre-cache tenant affiliates to avoid in-loop queries
+        $methodRows = (clone $aggregateQuery)
+            ->whereNotIn('payment_transactions.type', ['deposit', 'deposit_refund'])
+            ->selectRaw("payment_transactions.payment_method_id,
+                COUNT(*) as total_count,
+                SUM(CASE WHEN payment_transactions.type = 'refund' OR payment_transactions.direction = 'outflow' THEN -payment_transactions.amount ELSE payment_transactions.amount END) as total_amount")
+            ->groupBy('payment_transactions.payment_method_id')
+            ->get();
+
+        $methodsMap = PaymentMethod::whereIn('id', $methodRows->pluck('payment_method_id')->filter()->all())
+            ->get()
+            ->keyBy('id');
+
+        $breakdown = [];
+        foreach ($methodRows as $row) {
+            $method = $methodsMap->get($row->payment_method_id);
+            $name = $method ? $method->displayLabel() : 'Lainnya';
+            $breakdown[$name] = [
+                'count' => (int) $row->total_count,
+                'total' => (float) $row->total_amount,
+            ];
+        }
+
+        $typeRows = (clone $aggregateQuery)
+            ->whereNotIn('payment_transactions.type', ['deposit', 'deposit_refund'])
+            ->selectRaw("COALESCE(payment_transactions.type, 'settlement') as tx_type,
+                COUNT(*) as total_count,
+                SUM(payment_transactions.amount) as total_amount")
+            ->groupBy('tx_type')
+            ->get();
+
+        foreach ($typeRows as $row) {
+            $txType = $row->tx_type;
+            $key = in_array($txType, ['extension', 'penalty', 'refund'], true) ? $txType : 'rental';
+            $typeBreakdown[$key]['count'] += (int) $row->total_count;
+            $typeBreakdown[$key]['total'] += (float) $row->total_amount;
+        }
+
         $affiliatesMap = $businessId
             ? \App\Models\Affiliate::where('business_id', $businessId)->get()->keyBy('id')
             : collect();
 
-        $drawerCashInflow = 0.00;
-        $drawerCashOutflow = 0.00;
+        $branchRows = (clone $aggregateQuery)
+            ->leftJoin('bookings as b', 'b.id', '=', 'payment_transactions.booking_id')
+            ->leftJoin('payment_methods as pm', 'pm.id', '=', 'payment_transactions.payment_method_id')
+            ->whereNotIn('payment_transactions.type', ['deposit', 'deposit_refund'])
+            ->selectRaw("COALESCE(payment_transactions.branch_id, b.affiliate_id) as b_id,
+                COUNT(*) as total_count,
+                SUM(CASE WHEN payment_transactions.type = 'refund' OR payment_transactions.direction = 'outflow' THEN -payment_transactions.amount ELSE payment_transactions.amount END) as total_revenue,
+                SUM(CASE WHEN COALESCE(UPPER(pm.code), '') = 'CASH' AND (payment_transactions.type = 'refund' OR payment_transactions.direction = 'outflow') THEN -payment_transactions.amount WHEN COALESCE(UPPER(pm.code), '') = 'CASH' THEN payment_transactions.amount ELSE 0 END) as cash_revenue,
+                SUM(CASE WHEN COALESCE(UPPER(pm.code), '') <> 'CASH' AND (payment_transactions.type = 'refund' OR payment_transactions.direction = 'outflow') THEN -payment_transactions.amount WHEN COALESCE(UPPER(pm.code), '') <> 'CASH' THEN payment_transactions.amount ELSE 0 END) as non_cash_revenue")
+            ->groupBy('b_id')
+            ->get();
 
-        foreach ($txSummaryList as $tx) {
-            // Exclude void transactions from revenue and drawer calculations
-            if (($tx->status ?? 'completed') === 'void') {
+        foreach ($branchRows as $row) {
+            $bId = $row->b_id;
+            if ($bId === null) {
                 continue;
             }
 
-            $amount = (float)$tx->amount;
-            $rawMethodName = $tx->paymentMethod->name ?? '';
-            $methodName = $tx->paymentMethod ? $tx->paymentMethod->displayLabel() : 'Lainnya';
-            $methodCode = strtolower($tx->paymentMethod->code ?? '');
-            $isCash = $methodCode === 'cash' || ($methodCode === '' && str_contains(strtolower($rawMethodName), 'tunai'));
-
-            // Security deposits (`deposit` / `deposit_refund`) affect physical cash drawer balance
-            // when settled in cash, but are excluded from net revenue calculations.
-            if (in_array($tx->type, ['deposit', 'deposit_refund'], true)) {
-                if ($isCash) {
-                    if ($tx->type === 'deposit') {
-                        $drawerCashInflow += $amount;
-                    } else {
-                        $drawerCashOutflow += $amount;
-                    }
-                }
-                continue;
-            }
-
-            $isRefund = ($tx->type === 'refund' || ($tx->direction ?? 'inflow') === 'outflow');
-
-            if ($isCash) {
-                if ($isRefund) {
-                    $drawerCashOutflow += $amount;
-                } else {
-                    $drawerCashInflow += $amount;
-                }
-            }
-
-            if ($isRefund) {
-                $totalRevenue -= $amount;
-            } else {
-                $totalRevenue += $amount;
-            }
-
-            $txType = $tx->type ?? 'settlement';
-            if ($txType === 'penalty') {
-                $typeBreakdown['penalty']['count']++;
-                $typeBreakdown['penalty']['total'] += $amount;
-            } elseif ($txType === 'extension') {
-                $typeBreakdown['extension']['count']++;
-                $typeBreakdown['extension']['total'] += $amount;
-            } elseif ($txType === 'refund') {
-                $typeBreakdown['refund']['count']++;
-                $typeBreakdown['refund']['total'] += $amount;
-            } else {
-                $typeBreakdown['rental']['count']++;
-                $typeBreakdown['rental']['total'] += $amount;
-            }
-
-            if (!isset($breakdown[$methodName])) {
-                $breakdown[$methodName] = [
-                    'count' => 0,
-                    'total' => 0.00,
+            if (!isset($branchStats[$bId])) {
+                $branchModel = $affiliatesMap->get($bId) ?? \App\Models\Affiliate::find($bId);
+                $branchStats[$bId] = [
+                    'branch_id' => $bId,
+                    'branch_name' => $branchModel?->name ?? ('Cabang #' . $bId),
+                    'branch_code' => $branchModel?->code ?? 'CBG',
+                    'is_central' => (bool) ($branchModel?->is_central ?? false),
+                    'transaction_count' => 0,
+                    'total_revenue' => 0.00,
+                    'cash_revenue' => 0.00,
+                    'non_cash_revenue' => 0.00,
                 ];
             }
-            $breakdown[$methodName]['count']++;
-            if ($isRefund) {
-                $breakdown[$methodName]['total'] -= $amount;
-            } else {
-                $breakdown[$methodName]['total'] += $amount;
-            }
 
-            $bId = $tx->branch_id ?? $tx->booking?->affiliate_id;
-            if ($bId !== null) {
-                if (!isset($branchStats[$bId])) {
-                    $branchModel = $affiliatesMap->get($bId) ?? \App\Models\Affiliate::find($bId);
-                    $bName = $branchModel?->name ?? ($tx->booking?->affiliate?->name ?? ('Cabang #' . $bId));
-                    $bCode = $branchModel?->code ?? ($tx->booking?->affiliate?->code ?? 'CBG');
-                    $isCentral = (bool)($branchModel?->is_central ?? ($tx->booking?->affiliate?->is_central ?? false));
-                    $branchStats[$bId] = [
-                        'branch_id' => $bId,
-                        'branch_name' => $bName,
-                        'branch_code' => $bCode,
-                        'is_central' => $isCentral,
-                        'transaction_count' => 0,
-                        'total_revenue' => 0.00,
-                        'cash_revenue' => 0.00,
-                        'non_cash_revenue' => 0.00,
-                    ];
-                }
-                $branchStats[$bId]['transaction_count']++;
-                if ($isRefund) {
-                    $branchStats[$bId]['total_revenue'] -= $amount;
-                    if ($isCash) {
-                        $branchStats[$bId]['cash_revenue'] -= $amount;
-                    } else {
-                        $branchStats[$bId]['non_cash_revenue'] -= $amount;
-                    }
-                } else {
-                    $branchStats[$bId]['total_revenue'] += $amount;
-                    if ($isCash) {
-                        $branchStats[$bId]['cash_revenue'] += $amount;
-                    } else {
-                        $branchStats[$bId]['non_cash_revenue'] += $amount;
-                    }
-                }
-            }
+            $branchStats[$bId]['transaction_count'] = (int) $row->total_count;
+            $branchStats[$bId]['total_revenue'] = (float) $row->total_revenue;
+            $branchStats[$bId]['cash_revenue'] = (float) $row->cash_revenue;
+            $branchStats[$bId]['non_cash_revenue'] = (float) $row->non_cash_revenue;
         }
+
+        $cashTotals = (clone $aggregateQuery)
+            ->join('payment_methods as pm', 'pm.id', '=', 'payment_transactions.payment_method_id')
+            ->whereRaw("UPPER(pm.code) = 'CASH'")
+            ->selectRaw("COALESCE(SUM(CASE
+                    WHEN payment_transactions.type = 'deposit' THEN payment_transactions.amount
+                    WHEN payment_transactions.type = 'deposit_refund' THEN 0
+                    WHEN payment_transactions.type = 'refund' OR payment_transactions.direction = 'outflow' THEN 0
+                    ELSE payment_transactions.amount
+                END), 0) as inflow,
+                COALESCE(SUM(CASE
+                    WHEN payment_transactions.type IN ('deposit_refund', 'refund') OR payment_transactions.direction = 'outflow' THEN payment_transactions.amount
+                    ELSE 0
+                END), 0) as outflow")
+            ->first();
+
+        $drawerCashInflow = (float) ($cashTotals->inflow ?? 0);
+        $drawerCashOutflow = (float) ($cashTotals->outflow ?? 0);
 
         $branchBreakdownList = array_values($branchStats);
         if ($targetBranchId !== null) {
@@ -961,6 +879,8 @@ class CashierController extends Controller
             'active_shift' => $activeShiftData,
         ];
 
+        $shouldRedactBlindTotals = $hasOpenShift && !$isOwner;
+
         // Full True Blind Close: only expose cash drawer totals when no open shift is active.
         if ($hasOpenShift) {
             foreach ($breakdown as $methodKey => &$methodStats) {
@@ -975,6 +895,9 @@ class CashierController extends Controller
             foreach ($branchBreakdownList as &$branchItem) {
                 if ((int)$branchItem['branch_id'] === (int)$targetBranchId) {
                     $branchItem['cash_revenue'] = null;
+                    if ($shouldRedactBlindTotals) {
+                        $branchItem['total_revenue'] = null;
+                    }
                     $branchItem['is_blind_close'] = true;
                 }
             }
@@ -998,12 +921,40 @@ class CashierController extends Controller
                     ->sum('amount')
                 : (float)$cashDrawerExpenses;
 
+            // Scope closed-shift cash inflows/outflows to shift_id so overnight shifts include pre-midnight drawer activity
+            $shiftCashInflow = $drawerCashInflow;
+            $shiftCashOutflow = $drawerCashOutflow;
+            if (!empty($periodShiftIds)) {
+                $shiftCashTotals = PaymentTransaction::query()
+                    ->join('payment_methods as pm', 'pm.id', '=', 'payment_transactions.payment_method_id')
+                    ->whereIn('payment_transactions.shift_id', $periodShiftIds)
+                    ->where(function ($q) {
+                        $q->whereNull('payment_transactions.status')
+                          ->orWhere('payment_transactions.status', '!=', 'void');
+                    })
+                    ->whereRaw("UPPER(pm.code) = 'CASH'")
+                    ->selectRaw("COALESCE(SUM(CASE
+                            WHEN payment_transactions.type = 'deposit' THEN payment_transactions.amount
+                            WHEN payment_transactions.type = 'deposit_refund' THEN 0
+                            WHEN payment_transactions.type = 'refund' OR payment_transactions.direction = 'outflow' THEN 0
+                            ELSE payment_transactions.amount
+                        END), 0) as inflow,
+                        COALESCE(SUM(CASE
+                            WHEN payment_transactions.type IN ('deposit_refund', 'refund') OR payment_transactions.direction = 'outflow' THEN payment_transactions.amount
+                            ELSE 0
+                        END), 0) as outflow")
+                    ->first();
+
+                $shiftCashInflow = (float) ($shiftCashTotals->inflow ?? 0);
+                $shiftCashOutflow = (float) ($shiftCashTotals->outflow ?? 0);
+            }
+
             $cashReconciliation['opening_cash_float'] = $openingFloat;
-            $cashReconciliation['net_cash_revenue'] = (float)($drawerCashInflow - $drawerCashOutflow);
+            $cashReconciliation['net_cash_revenue'] = (float)($shiftCashInflow - $shiftCashOutflow);
             $cashReconciliation['cash_drawer_expenses'] = $periodDrawerExpenses;
             $cashReconciliation['expected_cash_in_drawer'] = (float)max(
                 0.00,
-                $openingFloat + $drawerCashInflow - $drawerCashOutflow - $periodDrawerExpenses
+                $openingFloat + $shiftCashInflow - $shiftCashOutflow - $periodDrawerExpenses
             );
         }
 
@@ -1022,7 +973,14 @@ class CashierController extends Controller
             ->latest('payment_transactions.transacted_at')
             ->paginate($perPage);
 
-        $recentTransactions = $recentTransactionsPaginator->getCollection()->map(function ($tx) {
+        $recentTransactions = $recentTransactionsPaginator->getCollection()->map(function ($tx) use ($shouldRedactBlindTotals) {
+            $methodCode = strtoupper((string) ($tx->paymentMethod?->code ?? ''));
+            $methodNameLower = strtolower((string) ($tx->paymentMethod?->name ?? ''));
+            $isCashTx = $methodCode === 'CASH'
+                || str_contains($methodNameLower, 'tunai')
+                || str_contains($methodNameLower, 'cash');
+            $redactCashAmount = $shouldRedactBlindTotals && $isCashTx;
+
             return [
                 'id' => $tx->id,
                 'transaction_code' => $tx->transaction_code,
@@ -1037,7 +995,8 @@ class CashierController extends Controller
                 'status' => $tx->status ?? 'completed',
                 'direction' => $tx->direction ?? ($tx->type === 'refund' ? 'outflow' : 'inflow'),
                 'cashier_name' => $tx->processedBy?->name ?? 'Kasir',
-                'amount' => (float)$tx->amount,
+                'amount' => $redactCashAmount ? null : (float)$tx->amount,
+                'is_blind_close' => $redactCashAmount,
                 'payment_method' => PaymentMethod::normalizeDisplayName($tx->paymentMethod, 'Tunai'),
                 'type' => $tx->type,
                 'type_label' => match ($tx->type) {
@@ -1049,8 +1008,8 @@ class CashierController extends Controller
                     'dp' => 'Uang Muka (DP)',
                     default => 'Sewa Kontrak Pokok',
                 },
-                'cash_received' => (float)$tx->cash_received,
-                'cash_change' => (float)$tx->cash_change,
+                'cash_received' => $redactCashAmount ? null : (float)$tx->cash_received,
+                'cash_change' => $redactCashAmount ? null : (float)$tx->cash_change,
                 'notes' => $tx->notes,
                 'transacted_at' => $tx->transacted_at?->toISOString() ?? (string)$tx->transacted_at,
                 'void_reason' => $tx->void_reason,
@@ -1075,7 +1034,7 @@ class CashierController extends Controller
             'start_date' => $bounds['start_date'],
             'end_date' => $bounds['end_date'],
             'timezone' => $tz,
-            'total_revenue' => (float)$totalRevenue,
+            'total_revenue' => $shouldRedactBlindTotals ? null : (float)$totalRevenue,
             'total_transactions' => (int)$totalTransactions,
             'total_expenses' => (float)$totalExpenses,
             'expense_breakdown' => (object)$expenseCategoryBreakdown,

@@ -207,8 +207,9 @@ class MultiCategoryRentalTest extends TestCase
     {
         $token = $this->cashier->createToken('Test')->plainTextToken;
 
-        $category = AssetCategory::create(['name' => 'Konsol Game', 'slug' => 'konsol-game']);
+        $category = AssetCategory::create(['business_id' => $this->business->id, 'name' => 'Konsol Game', 'slug' => 'konsol-game']);
         $model = AssetModel::create([
+            'business_id' => $this->business->id,
             'category_id' => $category->id,
             'brand' => 'Sony',
             'name' => 'PlayStation 5 Slim Digital 1TB',
@@ -228,6 +229,7 @@ class MultiCategoryRentalTest extends TestCase
         ]);
 
         $asset = Asset::create([
+            'business_id' => $this->business->id,
             'affiliate_id' => $this->affiliate->id,
             'model_id' => $model->id,
             'asset_code' => 'AST-PS5-001',

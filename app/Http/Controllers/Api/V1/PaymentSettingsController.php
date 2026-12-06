@@ -14,6 +14,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\Response;
 
 class PaymentSettingsController extends Controller
@@ -326,40 +327,54 @@ class PaymentSettingsController extends Controller
             $newConfig['bank_transfer_enabled'] = $toBool($rawVal, true);
         }
 
-        // Handle QR image removal
-        if (!empty($validated['remove_qris_image']) || $toBool($request->input('remove_qris_image'), false)) {
-            if (!empty($newConfig['qris_image_path'])) {
-                if (Storage::disk('public')->exists($newConfig['qris_image_path'])) {
-                    Storage::disk('public')->delete($newConfig['qris_image_path']);
-                }
-                if (Storage::disk('local')->exists($newConfig['qris_image_path'])) {
-                    Storage::disk('local')->delete($newConfig['qris_image_path']);
-                }
+        // Handle QR image removal (never delete the parent business's shared QRIS when editing a branch)
+        $businessSharedQrisPath = $business->payment_methods_config['qris_image_path'] ?? null;
+        $deleteOldQrisIfOwned = function (?string $oldPath, ?string $newPath = null) use ($branch, $businessSharedQrisPath): void {
+            if (empty($oldPath) || $oldPath === $newPath) {
+                return;
             }
+            if ($branch && $oldPath === $businessSharedQrisPath) {
+                return;
+            }
+            if (Storage::disk('local')->exists($oldPath)) {
+                Storage::disk('local')->delete($oldPath);
+            }
+            if (Storage::disk('public')->exists($oldPath)) {
+                Storage::disk('public')->delete($oldPath);
+            }
+        };
+
+        if (!empty($validated['remove_qris_image']) || $toBool($request->input('remove_qris_image'), false)) {
+            $deleteOldQrisIfOwned($newConfig['qris_image_path'] ?? null);
             $newConfig['qris_image_path'] = null;
             $newConfig['qris_raw_payload'] = null;
             $newConfig['qris_statis_enabled'] = false;
             $newConfig['is_dynamic_qris_enabled'] = false;
         }
 
-        // Scoped folder for store / branch QRIS
+        // Scoped folder on private local disk for store / branch QRIS
         $folder = 'qris';
 
         // Handle QR image file upload
         if ($request->hasFile('qris_image')) {
             $file = $request->file('qris_image');
-            $ext = strtolower($file->getClientOriginalExtension());
+            $bytes = file_get_contents($file->getRealPath());
+            $ext = $this->validateQrisImageBytes(
+                $bytes === false ? '' : $bytes,
+                'qris_image',
+                $file->getClientOriginalExtension()
+            );
             $filename = $branch
                 ? sprintf('%d_qris_%d.%s', $branch->id, time(), $ext)
                 : sprintf('biz_%d_qris_%d.%s', $business->id, time(), $ext);
-            $newPath = $file->storeAs($folder, $filename, 'public');
-            $absolutePath = Storage::disk('public')->path($newPath);
+            $newPath = $folder . '/' . $filename;
+            Storage::disk('local')->put($newPath, $bytes);
+            $absolutePath = Storage::disk('local')->path($newPath);
 
             $rawPayload = $qrisService->decodeQrisImage($absolutePath);
 
             if (!$rawPayload || !$qrisService->isValidQrisPayload($rawPayload)) {
-                // If decoding fails or is invalid EMVCo QRIS, delete uploaded file and reject
-                Storage::disk('public')->delete($newPath);
+                Storage::disk('local')->delete($newPath);
                 return response()->json([
                     'success' => false,
                     'message' => 'Gambar tidak valid atau barcode QRIS tidak terdeteksi.',
@@ -369,61 +384,55 @@ class PaymentSettingsController extends Controller
                 ], 422);
             }
 
-            // Delete old file safely
-            if (!empty($newConfig['qris_image_path']) && $newConfig['qris_image_path'] !== $newPath) {
-                if (Storage::disk('public')->exists($newConfig['qris_image_path'])) {
-                    Storage::disk('public')->delete($newConfig['qris_image_path']);
-                }
-                if (Storage::disk('local')->exists($newConfig['qris_image_path'])) {
-                    Storage::disk('local')->delete($newConfig['qris_image_path']);
-                }
-            }
+            $deleteOldQrisIfOwned($newConfig['qris_image_path'] ?? null, $newPath);
 
             $newConfig['qris_image_path'] = $newPath;
             $newConfig['qris_raw_payload'] = $rawPayload;
         } elseif (!empty($validated['qris_image_base64'])) {
-            // Handle base64 upload
-            $photoData = $validated['qris_image_base64'];
-            $ext = 'png';
-            if (preg_match('/^data:image\/(\w+);base64,/', $photoData, $matches)) {
-                $photoData = substr($photoData, strpos($photoData, ',') + 1);
-                $ext = strtolower($matches[1]);
-            }
-            $decoded = base64_decode($photoData);
-            if ($decoded !== false) {
-                $filename = $branch
-                    ? sprintf('%d_qris_%d.%s', $branch->id, time(), $ext)
-                    : sprintf('biz_%d_qris_%d.%s', $business->id, time(), $ext);
-                $newPath = $folder . '/' . $filename;
-                Storage::disk('public')->put($newPath, $decoded);
-                $absolutePath = Storage::disk('public')->path($newPath);
-
-                $rawPayload = $qrisService->decodeQrisImage($absolutePath);
-
-                if (!$rawPayload || !$qrisService->isValidQrisPayload($rawPayload)) {
-                    // If decoding fails or is invalid EMVCo QRIS, delete uploaded file and reject
-                    Storage::disk('public')->delete($newPath);
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Gambar tidak valid atau barcode QRIS tidak terdeteksi.',
-                        'errors' => [
-                            'qris_image' => ['Gambar tidak valid atau barcode QRIS tidak terdeteksi.'],
-                        ],
-                    ], 422);
+            $photoData = trim((string) $validated['qris_image_base64']);
+            $declaredExt = null;
+            if (str_starts_with(strtolower($photoData), 'data:')) {
+                if (!preg_match('/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/is', $photoData, $matches)) {
+                    throw ValidationException::withMessages([
+                        'qris_image_base64' => ['Format gambar QRIS tidak valid. Gunakan JPG, PNG, atau WEBP.'],
+                    ]);
                 }
-
-                if (!empty($newConfig['qris_image_path']) && $newConfig['qris_image_path'] !== $newPath) {
-                    if (Storage::disk('public')->exists($newConfig['qris_image_path'])) {
-                        Storage::disk('public')->delete($newConfig['qris_image_path']);
-                    }
-                    if (Storage::disk('local')->exists($newConfig['qris_image_path'])) {
-                        Storage::disk('local')->delete($newConfig['qris_image_path']);
-                    }
-                }
-
-                $newConfig['qris_image_path'] = $newPath;
-                $newConfig['qris_raw_payload'] = $rawPayload;
+                $declaredExt = strtolower($matches[1]);
+                $photoData = $matches[2];
             }
+
+            $decoded = base64_decode(preg_replace('/\s+/', '', $photoData), true);
+            if ($decoded === false) {
+                throw ValidationException::withMessages([
+                    'qris_image_base64' => ['Data gambar QRIS base64 tidak valid.'],
+                ]);
+            }
+
+            $ext = $this->validateQrisImageBytes($decoded, 'qris_image_base64', $declaredExt);
+            $filename = $branch
+                ? sprintf('%d_qris_%d.%s', $branch->id, time(), $ext)
+                : sprintf('biz_%d_qris_%d.%s', $business->id, time(), $ext);
+            $newPath = $folder . '/' . $filename;
+            Storage::disk('local')->put($newPath, $decoded);
+            $absolutePath = Storage::disk('local')->path($newPath);
+
+            $rawPayload = $qrisService->decodeQrisImage($absolutePath);
+
+            if (!$rawPayload || !$qrisService->isValidQrisPayload($rawPayload)) {
+                Storage::disk('local')->delete($newPath);
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Gambar tidak valid atau barcode QRIS tidak terdeteksi.',
+                    'errors' => [
+                        'qris_image' => ['Gambar tidak valid atau barcode QRIS tidak terdeteksi.'],
+                    ],
+                ], 422);
+            }
+
+            $deleteOldQrisIfOwned($newConfig['qris_image_path'] ?? null, $newPath);
+
+            $newConfig['qris_image_path'] = $newPath;
+            $newConfig['qris_raw_payload'] = $rawPayload;
         } elseif (!empty($validated['qris_raw_payload'])) {
             if ($qrisService->isValidQrisPayload($validated['qris_raw_payload'])) {
                 $newConfig['qris_raw_payload'] = $validated['qris_raw_payload'];
@@ -583,21 +592,67 @@ class PaymentSettingsController extends Controller
         $path = $config['qris_image_path'] ?? null;
 
         if ($path) {
-            if (Storage::disk('public')->exists($path)) {
-                return response()->file(Storage::disk('public')->path($path), [
-                    'Cache-Control' => 'no-cache, private, must-revalidate',
-                    'Content-Disposition' => 'inline',
-                ]);
-            }
+            $disk = Storage::disk('local')->exists($path)
+                ? 'local'
+                : (Storage::disk('public')->exists($path) ? 'public' : null);
 
-            if (Storage::disk('local')->exists($path)) {
-                return response()->file(Storage::disk('local')->path($path), [
-                    'Cache-Control' => 'no-cache, private, must-revalidate',
+            if ($disk !== null) {
+                $fullPath = Storage::disk($disk)->path($path);
+                $info = @getimagesize($fullPath);
+                $mime = match ($info[2] ?? null) {
+                    IMAGETYPE_JPEG => 'image/jpeg',
+                    IMAGETYPE_PNG => 'image/png',
+                    IMAGETYPE_WEBP => 'image/webp',
+                    default => null,
+                };
+
+                if ($mime === null) {
+                    return response()->json(['message' => 'Gambar QRIS tidak valid.'], 422);
+                }
+
+                return response()->file($fullPath, [
+                    'Content-Type' => $mime,
                     'Content-Disposition' => 'inline',
+                    'X-Content-Type-Options' => 'nosniff',
+                    'Cache-Control' => 'no-cache, private, must-revalidate',
                 ]);
             }
         }
 
         return response()->json(['message' => 'Gambar QRIS tidak ditemukan.'], 404);
+    }
+
+    /**
+     * Verify real binary image bytes (JPG/PNG/WEBP, max 5MB) and derive safe extension.
+     */
+    protected function validateQrisImageBytes(string $bytes, string $field, ?string $declaredExt = null): string
+    {
+        if ($declaredExt !== null && $declaredExt !== '' && !in_array(strtolower($declaredExt), ['jpg', 'jpeg', 'png', 'webp'], true)) {
+            throw ValidationException::withMessages([
+                $field => ['Format gambar tidak diizinkan. Gunakan JPG, PNG, atau WEBP.'],
+            ]);
+        }
+
+        if ($bytes === '' || strlen($bytes) > 5 * 1024 * 1024) {
+            throw ValidationException::withMessages([
+                $field => ['Ukuran gambar tidak valid atau melebihi batas maksimal 5MB.'],
+            ]);
+        }
+
+        $info = @getimagesizefromstring($bytes);
+        $ext = match ($info[2] ?? null) {
+            IMAGETYPE_JPEG => 'jpg',
+            IMAGETYPE_PNG => 'png',
+            IMAGETYPE_WEBP => 'webp',
+            default => null,
+        };
+
+        if ($ext === null) {
+            throw ValidationException::withMessages([
+                $field => ['File bukan gambar yang valid (JPG, PNG, atau WEBP).'],
+            ]);
+        }
+
+        return $ext;
     }
 }

@@ -239,7 +239,9 @@ class Business extends Model
         $config = array_replace_recursive($default, $this->payment_methods_config ?? []);
 
         if ($affiliateId) {
-            $branch = $this->branches()->find($affiliateId);
+            $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $this->id)
+                ->find($affiliateId);
             if ($branch) {
                 if (!empty($branch->payment_methods_config_override)) {
                     $config = array_replace_recursive($config, $branch->payment_methods_config_override);
@@ -273,14 +275,14 @@ class Business extends Model
         }
 
         $version = time();
-        if (\Illuminate\Support\Facades\Storage::disk('public')->exists($path)) {
-            $version = \Illuminate\Support\Facades\Storage::disk('public')->lastModified($path);
-            return asset('storage/' . $path) . "?v={$version}";
-        }
-
         if (\Illuminate\Support\Facades\Storage::disk('local')->exists($path)) {
             $version = \Illuminate\Support\Facades\Storage::disk('local')->lastModified($path);
             return url("/api/v1/payment-settings/qris-image?business_id={$this->id}" . ($affiliateId ? "&branch_id={$affiliateId}" : "") . "&v={$version}");
+        }
+
+        if (\Illuminate\Support\Facades\Storage::disk('public')->exists($path)) {
+            $version = \Illuminate\Support\Facades\Storage::disk('public')->lastModified($path);
+            return asset('storage/' . $path) . "?v={$version}";
         }
 
         return asset('storage/' . $path) . "?v={$version}";
@@ -340,7 +342,9 @@ class Business extends Model
         $closingTime = $this->shift_closing_time ?: '22:00';
 
         if ($affiliateId) {
-            $branch = $this->branches()->find($affiliateId);
+            $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $this->id)
+                ->find($affiliateId);
             if ($branch && !empty($branch->shift_opening_time_override)) {
                 $openingTime = $branch->shift_opening_time_override;
             }

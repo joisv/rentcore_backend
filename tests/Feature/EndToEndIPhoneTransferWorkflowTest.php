@@ -16,10 +16,12 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Tests\Concerns\CreatesTenantTestContext;
 use Tests\TestCase;
 
 class EndToEndIPhoneTransferWorkflowTest extends TestCase
 {
+    use CreatesTenantTestContext;
     use RefreshDatabase;
 
     protected Business $business;
@@ -150,6 +152,9 @@ class EndToEndIPhoneTransferWorkflowTest extends TestCase
             'business_member_id' => $bmOtherB->id,
             'affiliate_id' => $this->branchB->id,
         ]);
+
+        $this->openShiftFor($this->business, $this->branchA, $this->staffA);
+        $this->openShiftFor($this->business, $this->branchB, $this->staffX);
 
         // 5. Catalog: iPhone 11 Purple
         $category = AssetCategory::create([

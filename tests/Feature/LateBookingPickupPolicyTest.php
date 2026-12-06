@@ -47,6 +47,7 @@ class LateBookingPickupPolicyTest extends TestCase
             'password' => Hash::make('password'),
             'role' => 'affiliate_admin',
             'is_active' => true,
+            'manager_override_pin' => Hash::make('123456'),
         ]);
 
         $this->business = Business::create([
@@ -85,6 +86,7 @@ class LateBookingPickupPolicyTest extends TestCase
             'business_id' => $this->business->id,
             'user_id' => $this->owner->id,
             'role' => 'owner',
+            'manager_override_pin' => Hash::make('123456'),
             'is_active' => true,
         ]);
 
@@ -523,6 +525,7 @@ class LateBookingPickupPolicyTest extends TestCase
             ->postJson("/api/v1/bookings/{$lateBooking->id}/no-show", [
                 'dp_disposition' => 'refunded',
                 'reason' => 'Pelanggan batal datang',
+                'manager_pin' => '123456',
             ])
             ->assertStatus(200)
             ->assertJsonPath('data.status', 'no_show')

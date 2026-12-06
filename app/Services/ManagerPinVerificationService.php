@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Affiliate;
+use App\Models\BusinessMember;
 use App\Models\User;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Support\Facades\RateLimiter;
@@ -79,85 +80,74 @@ class ManagerPinVerificationService
             ], 429));
         }
 
-        $candidatesQuery = User::query()
-            ->where('is_active', true)
-            ->whereNotNull('manager_override_pin')
-            ->with(['businessMembers' => function ($q) use ($businessId) {
-                $q->where('is_active', true);
-                if ($businessId) {
-                    $q->where('business_id', $businessId);
-                }
-            }, 'businessMembers.branchMembers']);
+        $matchingManager = null;
 
         if ($businessId) {
-            $candidatesQuery->where(function ($outer) use ($businessId, $branchId, $allowBranchStaffWithPin) {
-                // Standard multi-tenant membership with explicit owner/admin role + branch scope
-                $outer->whereHas('businessMembers', function ($bm) use ($businessId, $branchId, $allowBranchStaffWithPin) {
-                    $bm->where('business_id', $businessId)
-                        ->where('is_active', true)
-                        ->where(function ($roleQ) use ($branchId, $allowBranchStaffWithPin) {
-                            $roleQ->where('role', 'owner')
-                                ->orWhere(function ($adminQ) use ($branchId) {
-                                    $adminQ->where('role', 'admin');
-                                    if ($branchId) {
-                                        $adminQ->where(function ($branchScope) use ($branchId) {
-                                            $branchScope->whereHas('user', fn ($uq) => $uq->where('affiliate_id', $branchId))
-                                                ->orWhereHas('branchMembers', fn ($brm) => $brm->where('affiliate_id', $branchId))
-                                                ->orWhere(function ($unrestricted) {
-                                                    $unrestricted->whereHas('user', fn ($uq) => $uq->whereNull('affiliate_id'))
-                                                        ->whereDoesntHave('branchMembers');
-                                                });
-                                        });
-                                    }
-                                });
-
-                            // Branch-assigned staff explicitly granted a Manager PIN by Owner/Admin
-                            if ($allowBranchStaffWithPin && $branchId) {
-                                $roleQ->orWhere(function ($staffQ) use ($branchId) {
-                                    $staffQ->where('role', 'staff')
-                                        ->where(function ($branchScope) use ($branchId) {
-                                            $branchScope->whereHas('user', fn ($uq) => $uq->where('affiliate_id', $branchId))
-                                                ->orWhereHas('branchMembers', fn ($brm) => $brm->where('affiliate_id', $branchId));
-                                        });
-                                });
-                            }
-                        });
-                })
-                // Legacy fallback: direct user role owner/admin when no business_members entry exists
-                ->orWhere(function ($legacy) use ($businessId, $branchId) {
-                    $legacy->whereDoesntHave('businessMembers', fn ($bm) => $bm->where('business_id', $businessId))
-                        ->whereIn('role', ['owner', 'admin'])
-                        ->where(function ($bizScope) use ($businessId, $branchId) {
-                            $bizScope->where('role', 'owner')
-                                ->whereHas('ownedBusinesses', fn ($ob) => $ob->where('id', $businessId));
+            // Primary path: strictly check business-scoped PINs on active BusinessMember rows
+            $memberCandidates = BusinessMember::query()
+                ->where('business_id', $businessId)
+                ->where('is_active', true)
+                ->whereNotNull('manager_override_pin')
+                ->whereHas('user', fn ($uq) => $uq->where('is_active', true))
+                ->where(function ($roleQ) use ($branchId, $allowBranchStaffWithPin) {
+                    $roleQ->where('role', 'owner')
+                        ->orWhere(function ($adminQ) use ($branchId) {
+                            $adminQ->where('role', 'admin');
                             if ($branchId) {
-                                $bizScope->orWhere(function ($adminBranch) use ($businessId, $branchId) {
-                                    $adminBranch->where('affiliate_id', $branchId)
-                                        ->whereHas('affiliate', fn ($aq) => $aq->where('business_id', $businessId));
+                                $adminQ->where(function ($branchScope) use ($branchId) {
+                                    $branchScope->whereHas('user', fn ($uq) => $uq->where('affiliate_id', $branchId))
+                                        ->orWhereHas('branchMembers', fn ($brm) => $brm->where('affiliate_id', $branchId))
+                                        ->orWhere(function ($unrestricted) {
+                                            $unrestricted->whereHas('user', fn ($uq) => $uq->whereNull('affiliate_id'))
+                                                ->whereDoesntHave('branchMembers');
+                                        });
                                 });
                             }
                         });
-                });
+
+                    if ($allowBranchStaffWithPin && $branchId) {
+                        $roleQ->orWhere(function ($staffQ) use ($branchId) {
+                            $staffQ->where('role', 'staff')
+                                ->where(function ($branchScope) use ($branchId) {
+                                    $branchScope->whereHas('user', fn ($uq) => $uq->where('affiliate_id', $branchId))
+                                        ->orWhereHas('branchMembers', fn ($brm) => $brm->where('affiliate_id', $branchId));
+                                });
+                        });
+                    }
+                })
+                ->with('user')
+                ->get();
+
+            $matchingMember = $memberCandidates->first(function (BusinessMember $bm) use ($normalizedPin) {
+                return password_verify($normalizedPin, (string) $bm->manager_override_pin);
             });
-        } else {
-            $candidatesQuery->where(function ($q) use ($branchId) {
-                $q->where('role', 'owner')
-                    ->orWhere(function ($adminQ) use ($branchId) {
-                        $adminQ->where('role', 'admin');
+
+            if ($matchingMember?->user) {
+                $matchingManager = $matchingMember->user;
+            } else {
+                // Legacy fallback ONLY for users with zero BusinessMember rows in this business
+                $legacyCandidates = User::query()
+                    ->where('is_active', true)
+                    ->whereNotNull('manager_override_pin')
+                    ->whereDoesntHave('businessMembers', fn ($bm) => $bm->where('business_id', $businessId))
+                    ->whereIn('role', ['owner', 'admin'])
+                    ->where(function ($bizScope) use ($businessId, $branchId) {
+                        $bizScope->where('role', 'owner')
+                            ->whereHas('ownedBusinesses', fn ($ob) => $ob->where('id', $businessId));
                         if ($branchId) {
-                            $adminQ->where(function ($bs) use ($branchId) {
-                                $bs->where('affiliate_id', $branchId)->orWhereNull('affiliate_id');
+                            $bizScope->orWhere(function ($adminBranch) use ($businessId, $branchId) {
+                                $adminBranch->where('affiliate_id', $branchId)
+                                    ->whereHas('affiliate', fn ($aq) => $aq->where('business_id', $businessId));
                             });
                         }
-                    });
-            });
+                    })
+                    ->get();
+
+                $matchingManager = $legacyCandidates->first(function (User $mgr) use ($normalizedPin) {
+                    return password_verify($normalizedPin, (string) $mgr->manager_override_pin);
+                });
+            }
         }
-
-        $candidates = $candidatesQuery->get();
-
-        $matchingManager = $candidates->first(function (User $mgr) use ($normalizedPin) {
-            return password_verify($normalizedPin, (string) $mgr->manager_override_pin);
-        });
 
         if (!$matchingManager) {
             RateLimiter::hit($throttleKey, self::DECAY_SECONDS);

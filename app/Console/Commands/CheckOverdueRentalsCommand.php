@@ -52,7 +52,8 @@ class CheckOverdueRentalsCommand extends Command
             ->chunkById(100, function ($overdueBookings) use (&$overdueAlertCount, &$totalOverdueScanned) {
                 foreach ($overdueBookings as $booking) {
                     $totalOverdueScanned++;
-                    $overdueHours = max(1, (int) ceil(Carbon::now()->diffInMinutes($booking->end_at) / 60));
+                    $overdueMinutes = max(1, (int) Carbon::parse($booking->end_at)->diffInMinutes(Carbon::now()));
+                    $overdueHours = max(1, (int) ceil($overdueMinutes / 60));
                     $notifs = $this->notificationService->notifyRentalOverdue($booking, $overdueHours);
                     if (!empty($notifs)) {
                         $overdueAlertCount += count($notifs);
