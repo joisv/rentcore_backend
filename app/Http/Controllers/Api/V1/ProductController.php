@@ -3,12 +3,15 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Models\Asset;
 use App\Models\AssetModel;
-use App\Models\Business;
+use App\Models\Booking;
+use App\Models\BookingItem;
 use App\Models\PricingTier;
 use App\Services\AuditLogService;
 use App\Services\PricingService;
 use Carbon\Carbon;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -468,25 +471,14 @@ class ProductController extends Controller
     }
 
     /**
-     * Delete a catalog model (Owner-only, blocked while units are active).
+     * Delete a catalog model (Owner-only, blocked while units or bookings reference it).
      */
     public function destroy(Request $request, int $id): JsonResponse
     {
         $user = $request->user();
         $tenantContext = app(\App\Tenancy\TenantContext::class);
-        $businessId = $tenantContext->getBusinessId();
 
-        // TenantScope confines this lookup to the active business, so a foreign model is a 404.
-        $product = AssetModel::findOrFail($id);
-
-        $member = $tenantContext->getMember()
-            ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
-        $business = $businessId ? Business::find($businessId) : null;
-        $isOwner = ($member && $member->isOwner())
-            || ($business && $user && (string) $business->owner_id === (string) $user->id)
-            || ($user && ($user->isSuperAdmin() || $user->isPlatformAdmin()));
-
-        if (!$isOwner) {
+        if (!$tenantContext->isOwner() && !($user && ($user->isSuperAdmin() || $user->isPlatformAdmin()))) {
             return response()->json([
                 'success' => false,
                 'message' => 'Hanya Owner yang dapat menghapus model.',
@@ -494,35 +486,73 @@ class ProductController extends Controller
             ], 403);
         }
 
-        if ($product->assets()->whereIn('status', ['rented', 'reserved', 'in_transit'])->exists()) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Model tidak dapat dihapus karena masih memiliki unit yang sedang disewa atau dalam mutasi.',
-                'code' => 'MODEL_HAS_ACTIVE_UNITS',
-            ], 422);
+        try {
+            $result = DB::transaction(function () use ($request, $id, $user) {
+                // TenantScope keeps this lookup inside the active business; the lock serializes unit inserts.
+                $product = AssetModel::whereKey($id)->lockForUpdate()->firstOrFail();
+
+                // Bypass the request branch scope so units in other branches never blind the guard.
+                $unitStatuses = Asset::withoutGlobalScopes()
+                    ->where('model_id', $id)
+                    ->pluck('status');
+
+                if ($unitStatuses->intersect(['rented', 'reserved', 'in_transit'])->isNotEmpty()) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Model tidak dapat dihapus karena masih memiliki unit yang sedang disewa atau dalam mutasi.',
+                        'code' => 'MODEL_HAS_ACTIVE_UNITS',
+                    ], 422);
+                }
+
+                // assets.model_id is FK-restricted, so idle units must be removed or archived first.
+                if ($unitStatuses->isNotEmpty()) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Model tidak dapat dihapus karena masih memiliki unit terdaftar.',
+                        'code' => 'MODEL_HAS_UNITS',
+                    ], 422);
+                }
+
+                if (Booking::where('asset_model_id', $id)->exists()
+                    || BookingItem::where('asset_model_id', $id)->exists()) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Model tidak dapat dihapus karena masih dirujuk oleh booking.',
+                        'code' => 'MODEL_REFERENCED_BY_BOOKINGS',
+                    ], 422);
+                }
+
+                $old = $product->toArray();
+                $product->delete();
+
+                AuditLogService::log(
+                    $user,
+                    'product.deleted',
+                    'AssetModel',
+                    $id,
+                    null,
+                    $old,
+                    $request->ip()
+                );
+
+                return $old;
+            });
+        } catch (QueryException $e) {
+            if ((string) $e->getCode() === '23000') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Model tidak dapat dihapus karena masih memiliki unit terdaftar.',
+                    'code' => 'MODEL_HAS_UNITS',
+                ], 422);
+            }
+            throw $e;
         }
 
-        // assets.model_id is FK-restricted, so idle units must be removed or archived first.
-        if ($product->assets()->exists()) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Model tidak dapat dihapus karena masih memiliki unit terdaftar.',
-                'code' => 'MODEL_HAS_UNITS',
-            ], 422);
+        if ($result instanceof JsonResponse) {
+            return $result;
         }
 
-        $old = $product->toArray();
-        $product->delete();
-
-        AuditLogService::log(
-            $user,
-            'product.deleted',
-            'AssetModel',
-            $id,
-            null,
-            $old,
-            $request->ip()
-        );
+        $this->deleteStoredModelImage($result['image_path'] ?? null, $id);
 
         return response()->json([
             'success' => true,

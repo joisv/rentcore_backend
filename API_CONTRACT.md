@@ -52,10 +52,14 @@ Paginated list endpoints return Laravel pagination inside `data` (`data`, `curre
 | `401` | — | `{"success":false,"message":"Unauthenticated."}` | Expired/missing Sanctum token (`bootstrap/app.php`). Triggers `ApiClient.onUnauthorized` (except `/auth/login`, `/auth/google`, `/auth/logout`). |
 | `403` | `BRANCH_ACCESS_DENIED` | `{"success":false,"message":"Akses cabang ditolak...","code":"BRANCH_ACCESS_DENIED"}` | Invalid/unauthorized `X-Branch-Id`, cross-branch `branch_id` param, or cross-branch record action. |
 | `403` | `NO_BRANCH_ASSIGNMENT` / `NO_BUSINESS_MEMBERSHIP` / `BUSINESS_ACCESS_DENIED` | `{"success":false,"message":"...","code":"..."}` | Unassigned staff or non-member tenant access. |
+| `403` | `OWNER_REQUIRED` | `{"success":false,"message":"Hanya Owner yang dapat menghapus model.","code":"OWNER_REQUIRED"}` | Non-owner calls `DELETE /products/{id}` or the `/asset-models/{id}` alias. |
 | `404` | `BUSINESS_NOT_FOUND` (or default) | `{"success":false,"message":"..."}` | Record missing or hidden by fail-closed `TenantScope`. |
 | `409` | `IDEMPOTENCY_IN_PROGRESS` | `{"success":false,"message":"Transaksi yang sama sedang diproses...","code":"IDEMPOTENCY_IN_PROGRESS"}` | Concurrent duplicate request with same `X-Idempotency-Key`. |
 | `409` | `IDEMPOTENCY_PAYLOAD_MISMATCH` | `{"success":false,"message":"Kunci idempotensi sudah digunakan untuk permintaan yang berbeda.","code":"IDEMPOTENCY_PAYLOAD_MISMATCH"}` | Same `X-Idempotency-Key` reused with another endpoint/scope or a different payload while the 300s registration is alive. |
 | `422` | `BRANCH_REQUIRED` | `{"success":false,"message":"...","code":"BRANCH_REQUIRED"}` | Consolidated-mode write missing `branch_id` (`/assets`, `/inventory/bulk-import`). |
+| `422` | `MODEL_HAS_ACTIVE_UNITS` | `{"success":false,"message":"...","code":"MODEL_HAS_ACTIVE_UNITS"}` | `DELETE /products/{id}` (or alias) while any unit is `rented`, `reserved`, or `in_transit`. |
+| `422` | `MODEL_HAS_UNITS` | `{"success":false,"message":"...","code":"MODEL_HAS_UNITS"}` | `DELETE /products/{id}` (or alias) while any unit still exists (any status), or a concurrent unit insert hits the FK. |
+| `422` | `MODEL_REFERENCED_BY_BOOKINGS` | `{"success":false,"message":"...","code":"MODEL_REFERENCED_BY_BOOKINGS"}` | `DELETE /products/{id}` (or alias) while a booking or booking item still references the model. |
 | `422` | `SHIFT_NOT_ACTIVE` | `{"message":"Shift belum dibuka...","success":false,"code":"SHIFT_NOT_ACTIVE","errors":{"shift":["..."],"cash_shift":["..."],"code":["SHIFT_NOT_ACTIVE"]}}` | Payment/cash mutation attempted without an open branch shift (`ShiftEnforcementService` + `bootstrap/app.php`). |
 | `422` | Validation (standard Laravel) | `{"message":"...","errors":{"field":["..."]}}` | Missing `branch_id` on `/bookings`, `/cashier/shift/*`, `/cashier/expenses`; invalid `manager_pin`; cross-branch FK; missing `late_fee_waiver_reason`; schedule collision. |
 | `429` | `PIN_RATE_LIMITED` | `{"success":false,"message":"...","code":"PIN_RATE_LIMITED","retry_after":300}` | 5 failed Manager PIN attempts in 5 minutes (or API rate limit). |
@@ -82,7 +86,7 @@ Paginated list endpoints return Laravel pagination inside `data` (`data`, `curre
 
 ### Inventory, Catalog & Pricing
 - `GET|POST /categories`, `GET|PUT|DELETE /categories/{id}`.
-- `GET|POST /products`, `GET|PUT /products/{id}`, `PUT /products/{id}/rates`, `POST /pricing/calculate`.
+- `GET|POST /products`, `GET|PUT|DELETE /products/{id}` (`DELETE` alias `/asset-models/{id}`; Owner-only — `403 OWNER_REQUIRED`; blocked with `422 MODEL_HAS_ACTIVE_UNITS`, `422 MODEL_HAS_UNITS`, or `422 MODEL_REFERENCED_BY_BOOKINGS`), `PUT /products/{id}/rates`, `POST /pricing/calculate`.
 - `GET|POST /assets`, `GET|PUT|DELETE /assets/{id}`, `GET /assets/models`, `GET /assets/models/availability`, `GET /assets/{id}/availability`, `POST /assets/{id}/approve|reject` (Owner-only).
 - `GET /inventory/import-template`, `POST /inventory/bulk-import` (`X-Idempotency-Key`, requires explicit `branch_id` -> `422 BRANCH_REQUIRED` if consolidated).
 
