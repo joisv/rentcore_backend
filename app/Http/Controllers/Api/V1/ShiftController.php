@@ -544,29 +544,33 @@ class ShiftController extends Controller
         $graceMinutes = $schedule['shift_grace_period_minutes'];
         $isOvernight = $schedule['is_overnight'];
 
-        // Compute start and end datetime for today's operating cycle
-        if ($isOvernight) {
-            if ($now->format('H:i') < $closingTime) {
-                $shiftOpenDt = Carbon::parse($now->toDateString() . ' ' . $openingTime, $timezone)->subDay();
-                $shiftCloseDt = Carbon::parse($now->toDateString() . ' ' . $closingTime, $timezone);
-            } else {
-                $shiftOpenDt = Carbon::parse($now->toDateString() . ' ' . $openingTime, $timezone);
-                $shiftCloseDt = Carbon::parse($now->toDateString() . ' ' . $closingTime, $timezone)->addDay();
-            }
-        } else {
-            $shiftOpenDt = Carbon::parse($now->toDateString() . ' ' . $openingTime, $timezone);
-            $shiftCloseDt = Carbon::parse($now->toDateString() . ' ' . $closingTime, $timezone);
-        }
-
-        $overdueDt = $shiftCloseDt->copy()->addMinutes($graceMinutes);
-        $closingSoonDt = $shiftCloseDt->copy()->subMinutes(60);
-
-        // Check if there is an active open shift
+        // Check if there is an active open shift first so overnight/overdue windows anchor to opened_at
         $activeShift = CashDrawerShift::where('status', 'open')
             ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
             ->when($branchId, fn($q) => $q->where('branch_id', $branchId))
             ->latest('opened_at')
             ->first();
+
+        $anchor = $activeShift
+            ? $activeShift->opened_at->copy()->setTimezone($timezone)
+            : $now;
+
+        // Compute start and end datetime for the operating cycle
+        if ($isOvernight) {
+            if ($anchor->format('H:i') < $closingTime) {
+                $shiftOpenDt = Carbon::parse($anchor->toDateString() . ' ' . $openingTime, $timezone)->subDay();
+                $shiftCloseDt = Carbon::parse($anchor->toDateString() . ' ' . $closingTime, $timezone);
+            } else {
+                $shiftOpenDt = Carbon::parse($anchor->toDateString() . ' ' . $openingTime, $timezone);
+                $shiftCloseDt = Carbon::parse($anchor->toDateString() . ' ' . $closingTime, $timezone)->addDay();
+            }
+        } else {
+            $shiftOpenDt = Carbon::parse($anchor->toDateString() . ' ' . $openingTime, $timezone);
+            $shiftCloseDt = Carbon::parse($anchor->toDateString() . ' ' . $closingTime, $timezone);
+        }
+
+        $overdueDt = $shiftCloseDt->copy()->addMinutes($graceMinutes);
+        $closingSoonDt = $shiftCloseDt->copy()->subMinutes(60);
 
         $operationalState = 'not_opened';
         $statusMessage = 'Shift belum dibuka untuk hari ini.';

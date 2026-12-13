@@ -42,6 +42,16 @@ class BackfillLegacyTenancyCommand extends Command
      */
     public function handle(): int
     {
+        if (app()->isProduction() && !$this->option('force')) {
+            $this->error('Refusing to run legacy tenancy backfill in production without --force.');
+            return Command::FAILURE;
+        }
+
+        if (!$this->option('force') && !$this->confirm('This backfills ALL users into rentcore-network. Continue?', false)) {
+            $this->warn('Aborted.');
+            return Command::FAILURE;
+        }
+
         $this->info('Starting Legacy Tenancy Backfill...');
 
         // 1. Identify primary owner user

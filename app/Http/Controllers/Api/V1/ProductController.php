@@ -6,9 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Models\Asset;
 use App\Models\AssetModel;
 use App\Models\Booking;
-use App\Models\BookingItem;
 use App\Models\PricingTier;
+use App\Scopes\TenantScope;
 use App\Services\AuditLogService;
+use App\Services\BookingAvailabilityService;
 use App\Services\PricingService;
 use Carbon\Carbon;
 use Illuminate\Database\QueryException;
@@ -96,6 +97,9 @@ class ProductController extends Controller
 
         if ($request->has('is_active')) {
             $query->where('is_active', filter_var($request->is_active, FILTER_VALIDATE_BOOLEAN));
+        } else {
+            // Archived models stay in the database for booking history but must leave the active catalog.
+            $query->where('is_active', true);
         }
 
         if ($request->filled('search')) {
@@ -488,11 +492,13 @@ class ProductController extends Controller
 
         try {
             $result = DB::transaction(function () use ($request, $id, $user) {
-                // TenantScope keeps this lookup inside the active business; the lock serializes unit inserts.
+                // TenantScope keeps this lookup inside the active business; the lock serializes concurrent deletes.
                 $product = AssetModel::whereKey($id)->lockForUpdate()->firstOrFail();
 
-                // Bypass the request branch scope so units in other branches never blind the guard.
-                $unitStatuses = Asset::withoutGlobalScopes()
+                // Bypass only the request business/branch scope so units in other branches never blind
+                // the guard, while still excluding soft-deleted units if Asset ever adds SoftDeletes.
+                $unitStatuses = Asset::withoutGlobalScope(TenantScope::class)
+                    ->where('business_id', $product->business_id)
                     ->where('model_id', $id)
                     ->pluck('status');
 
@@ -504,25 +510,94 @@ class ProductController extends Controller
                     ], 422);
                 }
 
-                // assets.model_id is FK-restricted, so idle units must be removed or archived first.
-                if ($unitStatuses->isNotEmpty()) {
+                // Archived units must not block deletion; they only preserve history.
+                if ($unitStatuses->reject(fn ($status) => $status === 'retired')->isNotEmpty()) {
+                    $blockers = Asset::withoutGlobalScope(TenantScope::class)
+                        ->where('business_id', $product->business_id)
+                        ->where('model_id', $id)
+                        ->where('status', '!=', 'retired')
+                        ->with('affiliate:id,name')
+                        ->orderBy('affiliate_id')
+                        ->get(['id', 'affiliate_id', 'status', 'asset_code']);
+
+                    $branchNames = $blockers
+                        ->map(fn ($a) => $a->affiliate?->name)
+                        ->filter()
+                        ->unique()
+                        ->values()
+                        ->join(', ');
+                    $codes = $blockers
+                        ->pluck('asset_code')
+                        ->filter()
+                        ->take(5)
+                        ->join(', ');
+                    $suffix = $blockers->count() > 5 ? ' dll.' : '';
+
+                    $message = "Model masih memiliki {$blockers->count()} unit terdaftar"
+                        . ($branchNames !== '' ? " di cabang {$branchNames}" : '')
+                        . ($codes !== '' ? " ({$codes}{$suffix})" : '')
+                        . '. Hapus atau pindahkan unit tersebut terlebih dahulu.';
+
                     return response()->json([
                         'success' => false,
-                        'message' => 'Model tidak dapat dihapus karena masih memiliki unit terdaftar.',
+                        'message' => $message,
                         'code' => 'MODEL_HAS_UNITS',
+                        'data' => [
+                            'blocking_units' => $blockers->map(fn ($a) => [
+                                'id' => $a->id,
+                                'asset_code' => $a->asset_code,
+                                'status' => $a->status,
+                                'affiliate_id' => $a->affiliate_id,
+                                'branch_name' => $a->affiliate?->name,
+                            ])->values(),
+                        ],
                     ], 422);
                 }
 
-                if (Booking::where('asset_model_id', $id)->exists()
-                    || BookingItem::where('asset_model_id', $id)->exists()) {
+                $bookingStatuses = Booking::withoutGlobalScope(TenantScope::class)
+                    ->where('business_id', $product->business_id)
+                    ->where(function ($q) use ($id) {
+                        $q->where('asset_model_id', $id)
+                          ->orWhereHas('items', fn ($items) => $items->where('asset_model_id', $id));
+                    })
+                    ->pluck('status');
+
+                if ($bookingStatuses->intersect(BookingAvailabilityService::ACTIVE_RESERVATION_STATUSES)->isNotEmpty()) {
                     return response()->json([
                         'success' => false,
-                        'message' => 'Model tidak dapat dihapus karena masih dirujuk oleh booking.',
+                        'message' => 'Model tidak dapat dihapus karena masih dirujuk oleh booking aktif.',
                         'code' => 'MODEL_REFERENCED_BY_BOOKINGS',
                     ], 422);
                 }
 
                 $old = $product->toArray();
+                $hasRetiredUnits = $unitStatuses->contains('retired');
+
+                // Units with history or past bookings stay referenced, so archive the model instead
+                // of breaking those relations with a hard delete.
+                if ($hasRetiredUnits || $bookingStatuses->isNotEmpty()) {
+                    $product->update(['is_active' => false]);
+
+                    AuditLogService::log(
+                        $user,
+                        'product.archived',
+                        'AssetModel',
+                        $id,
+                        ['is_active' => false],
+                        $old,
+                        $request->ip()
+                    );
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Model berhasil dihapus/diarsipkan.',
+                        'data' => [
+                            'id' => $id,
+                            'action' => 'archived',
+                        ],
+                    ]);
+                }
+
                 $product->delete();
 
                 AuditLogService::log(
@@ -659,7 +734,21 @@ class ProductController extends Controller
                 ]);
             }
 
-            $storedPath = 'models/' . Str::uuid()->toString() . '.' . $ext;
+            $imageInfo = @getimagesizefromstring($decoded);
+            $allowedMimeToExt = [
+                'image/jpeg' => 'jpg',
+                'image/png' => 'png',
+                'image/webp' => 'webp',
+                'image/gif' => 'gif',
+            ];
+            $detectedMime = is_array($imageInfo) ? strtolower((string) ($imageInfo['mime'] ?? '')) : '';
+            if (!isset($allowedMimeToExt[$detectedMime])) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'image' => ['File gambar tidak valid. Pastikan file benar-benar gambar JPG, PNG, WEBP, atau GIF.'],
+                ]);
+            }
+
+            $storedPath = 'models/' . Str::uuid()->toString() . '.' . $allowedMimeToExt[$detectedMime];
             Storage::disk('public')->put($storedPath, $decoded);
             $this->deleteStoredModelImage($previousPath, $modelId);
 

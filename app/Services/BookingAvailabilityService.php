@@ -546,13 +546,12 @@ class BookingAvailabilityService
             })
             ->where('start_at', '<', $endAtUtc)
             ->where(function ($q) use ($startAtUtc, $now) {
-                $q->where('end_at', '>', $startAtUtc);
-                if ($now->gte($startAtUtc)) {
-                    $q->orWhere(function ($oq) use ($now) {
+                $q->where('end_at', '>', $startAtUtc)
+                    // Overdue unreturned units remain physically unavailable until returned.
+                    ->orWhere(function ($oq) use ($now) {
                         $oq->whereIn('status', ['rented', 'active'])
                             ->where('end_at', '<=', $now);
                     });
-                }
             })
             ->orderBy('start_at', 'asc');
 
@@ -652,13 +651,12 @@ class BookingAvailabilityService
             ->when($excludeBookingId, fn ($q) => $q->where('id', '!=', $excludeBookingId))
             ->where('start_at', '<', $endAtUtc)
             ->where(function ($q) use ($startAtUtc, $now) {
-                $q->where('end_at', '>', $startAtUtc);
-                if ($now->gte($startAtUtc)) {
-                    $q->orWhere(function ($oq) use ($now) {
+                $q->where('end_at', '>', $startAtUtc)
+                    // Overdue unreturned units remain physically unavailable until returned.
+                    ->orWhere(function ($oq) use ($now) {
                         $oq->whereIn('status', ['rented', 'active'])
                            ->where('end_at', '<=', $now);
                     });
-                }
             })
             ->with([
                 'items' => function ($iq) {

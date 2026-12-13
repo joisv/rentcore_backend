@@ -9,6 +9,7 @@ use App\Models\BusinessMember;
 use App\Models\InventoryTransfer;
 use App\Models\User;
 use App\Services\AuditLogService;
+use App\Services\BookingAvailabilityService;
 use App\Services\NotificationService;
 use App\Tenancy\TenantContext;
 use Carbon\Carbon;
@@ -20,7 +21,8 @@ use Illuminate\Validation\ValidationException;
 class TransferController extends Controller
 {
     public function __construct(
-        protected NotificationService $notificationService
+        protected NotificationService $notificationService,
+        protected BookingAvailabilityService $availabilityService
     ) {}
 
     /**
@@ -292,6 +294,18 @@ class TransferController extends Controller
             if ($hasActiveTransfer) {
                 throw ValidationException::withMessages([
                     'asset_id' => ['Perangkat ini sedang dalam proses mutasi aktif lain.'],
+                ]);
+            }
+
+            // Block transfer if this physical unit is already promised to an active or upcoming booking.
+            $bookingConflict = $this->availabilityService->findEarliestConflictForAsset(
+                $asset,
+                Carbon::now(),
+                Carbon::now()->addYears(10)
+            );
+            if ($bookingConflict) {
+                throw ValidationException::withMessages([
+                    'asset_id' => ["Perangkat tidak dapat dimutasi karena sedang terikat jadwal booking ({$bookingConflict->booking_code})."],
                 ]);
             }
 

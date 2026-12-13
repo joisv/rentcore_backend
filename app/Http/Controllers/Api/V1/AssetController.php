@@ -9,6 +9,7 @@ use App\Models\AssetModel;
 use App\Models\Business;
 use App\Models\PricingTier;
 use App\Services\AuditLogService;
+use App\Services\IdempotencyService;
 use App\Services\InventoryBulkImportService;
 use App\Services\NotificationService;
 use Carbon\Carbon;
@@ -704,55 +705,13 @@ class AssetController extends Controller
             ],
             'imei_1' => 'nullable|string|max:50',
             'imei_2' => 'nullable|string|max:50',
-            'status' => 'nullable|in:ready,reserved,rented,maintenance,in_transit,retired,lost',
+            // Disallow manually setting operational statuses (rented/reserved/in_transit) unless unchanged.
+            'status' => ['nullable', Rule::in(array_values(array_unique(['ready', 'maintenance', 'retired', 'lost', $asset->status])))],
             'condition_grade' => 'nullable|in:A,B,C',
             'battery_health' => 'nullable|integer|min:0|max:100',
             'hourly_late_fee' => 'nullable|numeric|min:0',
             'notes' => 'nullable|string',
         ]);
-
-        // 4. Guard model_id change
-        if (isset($validated['model_id']) && (int)$validated['model_id'] !== (int)$asset->model_id) {
-            if ($asset->bookingItems()->exists()) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Tidak dapat mengubah model katalog unit karena unit memiliki riwayat booking/transaksi rental.',
-                    'code' => 'MODEL_CHANGE_RESTRICTED',
-                ], 422);
-            }
-            if (in_array($asset->status, ['rented', 'reserved', 'in_transit'])) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Tidak dapat mengubah model katalog saat unit sedang aktif disewa, dipesan, atau dalam proses mutasi.',
-                    'code' => 'ACTIVE_STATE_RESTRICTED',
-                ], 422);
-            }
-        }
-
-        // 5. Guard status change
-        if (isset($validated['status']) && $validated['status'] !== $asset->status) {
-            if ($asset->status === 'rented') {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Status unit tidak dapat diubah secara manual saat unit sedang aktif disewa pelanggan. Selesaikan pengembalian (return) terlebih dahulu.',
-                    'code' => 'RENTED_STATUS_LOCKED',
-                ], 422);
-            }
-            if ($asset->status === 'in_transit') {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Status unit tidak dapat diubah secara manual saat unit dalam proses mutasi antar cabang. Selesaikan atau batalkan mutasi terlebih dahulu.',
-                    'code' => 'IN_TRANSIT_STATUS_LOCKED',
-                ], 422);
-            }
-            if ($asset->status === 'pending_approval') {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Unit yang menunggu persetujuan hanya dapat diubah statusnya melalui persetujuan Owner.',
-                    'code' => 'PENDING_APPROVAL_LOCKED',
-                ], 422);
-            }
-        }
 
         // Format uppercase identifiers
         if (isset($validated['asset_code'])) {
@@ -763,6 +722,64 @@ class AssetController extends Controller
         }
 
         return DB::transaction(function () use ($request, $asset, $validated) {
+            $asset = Asset::whereKey($asset->id)->lockForUpdate()->firstOrFail();
+
+            // 4. Guard model_id change against the locked row
+            if (isset($validated['model_id']) && (int)$validated['model_id'] !== (int)$asset->model_id) {
+                if ($asset->bookingItems()->exists()) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Tidak dapat mengubah model katalog unit karena unit memiliki riwayat booking/transaksi rental.',
+                        'code' => 'MODEL_CHANGE_RESTRICTED',
+                    ], 422);
+                }
+                if (in_array($asset->status, ['rented', 'reserved', 'in_transit'], true)) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Tidak dapat mengubah model katalog saat unit sedang aktif disewa, dipesan, atau dalam proses mutasi.',
+                        'code' => 'ACTIVE_STATE_RESTRICTED',
+                    ], 422);
+                }
+            }
+
+            // 5. Guard status change against the locked row
+            if (isset($validated['status']) && $validated['status'] !== $asset->status) {
+                if ($asset->status === 'rented') {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Status unit tidak dapat diubah secara manual saat unit sedang aktif disewa pelanggan. Selesaikan pengembalian (return) terlebih dahulu.',
+                        'code' => 'RENTED_STATUS_LOCKED',
+                    ], 422);
+                }
+                if ($asset->status === 'in_transit') {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Status unit tidak dapat diubah secara manual saat unit dalam proses mutasi antar cabang. Selesaikan atau batalkan mutasi terlebih dahulu.',
+                        'code' => 'IN_TRANSIT_STATUS_LOCKED',
+                    ], 422);
+                }
+                if ($asset->status === 'reserved') {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Status unit tidak dapat diubah secara manual saat unit sedang dipesan atau dalam antrean mutasi.',
+                        'code' => 'RESERVED_STATUS_LOCKED',
+                    ], 422);
+                }
+                if ($asset->status === 'pending_approval') {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Unit yang menunggu persetujuan hanya dapat diubah statusnya melalui persetujuan Owner.',
+                        'code' => 'PENDING_APPROVAL_LOCKED',
+                    ], 422);
+                }
+                if ($asset->status === 'rejected') {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Unit yang ditolak Owner tidak dapat diubah statusnya secara manual.',
+                        'code' => 'REJECTED_STATUS_LOCKED',
+                    ], 422);
+                }
+            }
             $oldValues = $asset->only([
                 'model_id',
                 'asset_code',
@@ -1126,17 +1143,24 @@ class AssetController extends Controller
             }
         }
 
-        $result = $this->bulkImportService->import(
-            $request->all(),
-            $user,
+        return IdempotencyService::execute(
+            $request,
             (int) $businessId,
-            (int) $affiliateId,
-            $isOwner,
-            $isOwnerOrAdmin,
-            $registrationPolicy,
-            $request->ip()
-        );
+            'inventory.bulk_import',
+            function () use ($request, $user, $businessId, $affiliateId, $isOwner, $isOwnerOrAdmin, $registrationPolicy): JsonResponse {
+                $result = $this->bulkImportService->import(
+                    $request->all(),
+                    $user,
+                    (int) $businessId,
+                    (int) $affiliateId,
+                    $isOwner,
+                    $isOwnerOrAdmin,
+                    $registrationPolicy,
+                    $request->ip()
+                );
 
-        return response()->json($result['payload'], $result['status']);
+                return response()->json($result['payload'], $result['status']);
+            }
+        );
     }
 }

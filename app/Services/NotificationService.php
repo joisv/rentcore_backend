@@ -493,7 +493,7 @@ class NotificationService
 
         $customerName = $booking->customer?->name ?? 'Pelanggan';
         $customerPhone = $booking->customer?->phone ?? '-';
-        $todayDate = Carbon::today()->format('Y-m-d');
+        $todayDate = Carbon::now($business->timezone ?: 'Asia/Jakarta')->toDateString();
         $dedupPrefix = "rental.overdue:{$booking->id}:{$todayDate}";
 
         $title = "Unit Sewa Overdue ({$overdueHours} Jam)";
@@ -558,7 +558,7 @@ class NotificationService
             return [];
         }
 
-        $todayDate = Carbon::today()->format('Y-m-d');
+        $todayDate = Carbon::now($business->timezone ?: 'Asia/Jakarta')->toDateString();
         $dedupKey = "inventory.low_stock:{$branch->id}:{$todayDate}:{$business->owner_id}";
 
         $title = "Stok Siap Sewa Menipis ({$branch->name})";

@@ -171,8 +171,9 @@ class ResignationController extends Controller
             ], 422);
         }
 
-        // Prevent resign submission while user still has an active open cash drawer shift
-        $hasOpenShift = CashDrawerShift::where('business_id', $businessId)
+        // Prevent resign submission while user still has an active open cash drawer shift (bypass request branch/business scope)
+        $hasOpenShift = CashDrawerShift::withoutGlobalScope(\App\Scopes\TenantScope::class)
+            ->where('business_id', $businessId)
             ->where('opened_by', $user->id)
             ->where('status', 'open')
             ->exists();
@@ -304,42 +305,22 @@ class ResignationController extends Controller
             'decision_notes' => 'nullable|string|max:1000',
         ]);
 
-        // Operational Guardrail 1: Open cash drawer shifts
-        $hasOpenShift = CashDrawerShift::where('business_id', $businessId)
-            ->where('opened_by', $resignation->user_id)
-            ->where('status', 'open')
-            ->exists();
+        // Operational Guardrails (bypass request TenantScope so cross-business/branch header cannot blind them)
+        return DB::transaction(function () use ($requestId, $validated, $user, $request, $businessId) {
+            $resignation = StaffResignationRequest::where('id', $requestId)
+                ->where('business_id', $businessId)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        if ($hasOpenShift) {
-            throw ValidationException::withMessages([
-                'shift' => [
-                    'Staf masih memiliki shift kasir yang sedang aktif. ' .
-                    'Tutup dan rekonsiliasi shift kasir terlebih dahulu sebelum menyetujui pengunduran diri.'
-                ],
-            ]);
-        }
+            if ($resignation->status !== 'pending') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Permohonan resign ini sudah diproses sebelumnya.',
+                ], 422);
+            }
 
-        // Operational Guardrail 2: In-transit inventory transfers (sender or designated recipient)
-        $hasInTransitTransfer = InventoryTransfer::where('business_id', $businessId)
-            ->where(function ($q) use ($resignation) {
-                $q->where('sent_by', $resignation->user_id)
-                  ->orWhere('recipient_id', $resignation->user_id)
-                  ->orWhere('received_by', $resignation->user_id);
-            })
-            ->whereIn('status', ['pending', 'in_transit'])
-            ->exists();
-
-        if ($hasInTransitTransfer) {
-            throw ValidationException::withMessages([
-                'transfer' => [
-                    'Staf masih terlibat dalam mutasi unit berstatus pending atau in-transit. ' .
-                    'Selesaikan penerimaan atau batalkan mutasi unit terlebih dahulu sebelum menyetujui pengunduran diri.'
-                ],
-            ]);
-        }
-
-        return DB::transaction(function () use ($resignation, $validated, $user, $request, $businessId) {
-            $stillOpenShift = CashDrawerShift::where('business_id', $businessId)
+            $stillOpenShift = CashDrawerShift::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $businessId)
                 ->where('opened_by', $resignation->user_id)
                 ->where('status', 'open')
                 ->lockForUpdate()
@@ -354,7 +335,8 @@ class ResignationController extends Controller
                 ]);
             }
 
-            $stillInTransitTransfer = InventoryTransfer::where('business_id', $businessId)
+            $stillInTransitTransfer = InventoryTransfer::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $businessId)
                 ->where(function ($q) use ($resignation) {
                     $q->where('sent_by', $resignation->user_id)
                       ->orWhere('recipient_id', $resignation->user_id)
@@ -384,8 +366,11 @@ class ResignationController extends Controller
             if ($member) {
                 // Remove all branch assignments
                 BranchMember::where('business_member_id', $member->id)->delete();
-                // Deactivate business membership cleanly
-                $memberUpdates = ['is_active' => false];
+                // Deactivate business membership and revoke any Manager PIN
+                $memberUpdates = [
+                    'is_active' => false,
+                    'manager_override_pin' => null,
+                ];
                 if (Schema::hasColumn('business_members', 'left_at')) {
                     $memberUpdates['left_at'] = Carbon::now();
                 }

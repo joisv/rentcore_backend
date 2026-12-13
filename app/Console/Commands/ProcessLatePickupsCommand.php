@@ -45,12 +45,29 @@ class ProcessLatePickupsCommand extends Command
         $latePickupCount = 0;
 
         Booking::withoutGlobalScopes()
-            ->with(['business', 'affiliate', 'customer', 'assetModel', 'items.asset.model', 'payments'])
+            ->select(['id', 'business_id', 'affiliate_id', 'start_at', 'end_at', 'grace_expires_at', 'grace_extended_until', 'status'])
+            ->with(['business:id,booking_grace_period_minutes,auto_expire_unpaid_booking,auto_expire_paid_booking,late_pickup_end_time_mode'])
             ->whereIn('status', ['booked', 'reserved', 'confirmed', 'late_pickup'])
             ->whereNotNull('start_at')
             ->whereNotNull('end_at')
+            ->where('start_at', '<=', $now)
             ->chunkById(100, function ($bookings) use ($now, &$expiredCount, &$autoNoShowCount, &$latePickupCount) {
                 foreach ($bookings as $booking) {
+                    // Pre-check deadlines before opening a DB transaction or taking a row lock.
+                    $preStartAt = Carbon::parse($booking->start_at);
+                    $preEndAt = Carbon::parse($booking->end_at);
+                    if ($now->lt($preEndAt)) {
+                        $prePolicy = $booking->business ? $booking->business->getLatePickupPolicy() : ['booking_grace_period_minutes' => 60];
+                        $preDefaultDeadline = $preStartAt->copy()->addMinutes(max(1, (int) ($prePolicy['booking_grace_period_minutes'] ?? 60)));
+                        $preExtended = $booking->grace_extended_until
+                            ? Carbon::parse($booking->grace_extended_until)
+                            : ($booking->grace_expires_at ? Carbon::parse($booking->grace_expires_at) : null);
+                        $preDeadline = ($preExtended && $preExtended->gt($preDefaultDeadline)) ? $preExtended : $preDefaultDeadline;
+                        if ($now->lte($preDeadline)) {
+                            continue;
+                        }
+                    }
+
                     try {
                         $notificationAction = null;
 
@@ -121,7 +138,7 @@ class ProcessLatePickupsCommand extends Command
                             }
 
                             // 2. Past grace deadline and before end_at
-                            $paidAmount = (float) $locked->paid_amount;
+                            $paidAmount = $locked->netPaidAmount();
 
                             if ($paidAmount <= 0 && ($policy['auto_expire_unpaid_booking'] ?? true)) {
                                 $updated = $this->bookingService->markNoShow(

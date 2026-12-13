@@ -333,6 +333,24 @@ class BookingController extends Controller
             ]);
         };
 
+        $replayIdempotentBooking = function (Booking $existingBooking) use ($tenantContext): JsonResponse {
+            // Never leak another branch's booking when a branch-restricted user reuses a key.
+            if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch((int) $existingBooking->affiliate_id)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Kunci idempotensi sudah digunakan untuk permintaan yang berbeda.',
+                    'code' => 'IDEMPOTENCY_PAYLOAD_MISMATCH',
+                ], 409);
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Transaksi booking telah diproses sebelumnya (Idempotent).',
+                'is_idempotent' => true,
+                'data' => $existingBooking,
+            ], 200)->header('X-Idempotent-Replay', 'true');
+        };
+
         $headerBranchId = $request->header('X-Branch-Id') ? (int)$request->header('X-Branch-Id') : null;
         if (!empty($payload['affiliate_id']) && $headerBranchId && (int)$payload['affiliate_id'] !== $headerBranchId) {
             throw \Illuminate\Validation\ValidationException::withMessages([
@@ -347,14 +365,9 @@ class BookingController extends Controller
             $request,
             $businessId ? (int) $businessId : null,
             'booking.store',
-            function () use ($isScheduled, $payload, $headerBranchId, $request, $findExistingByIdempotency): JsonResponse {
+            function () use ($isScheduled, $payload, $headerBranchId, $request, $findExistingByIdempotency, $replayIdempotentBooking): JsonResponse {
                 if ($existingBooking = $findExistingByIdempotency()) {
-                    return response()->json([
-                        'success' => true,
-                        'message' => 'Transaksi booking telah diproses sebelumnya (Idempotent).',
-                        'is_idempotent' => true,
-                        'data' => $existingBooking,
-                    ], 200)->header('X-Idempotent-Replay', 'true');
+                    return $replayIdempotentBooking($existingBooking);
                 }
 
                 try {
@@ -392,12 +405,7 @@ class BookingController extends Controller
                     ], 201);
                 } catch (\Illuminate\Database\UniqueConstraintViolationException | \Illuminate\Database\QueryException $e) {
                     if ($existingBooking = $findExistingByIdempotency()) {
-                        return response()->json([
-                            'success' => true,
-                            'message' => 'Transaksi booking telah diproses sebelumnya (Idempotent).',
-                            'is_idempotent' => true,
-                            'data' => $existingBooking,
-                        ], 200);
+                        return $replayIdempotentBooking($existingBooking);
                     }
                     throw $e;
                 }
@@ -919,7 +927,7 @@ class BookingController extends Controller
         $booking = Booking::findOrFail($id);
         $rawGrace = $validated['grace_extended_until'] ?? $validated['grace_expires_at'] ?? null;
         $newGraceAt = !empty($rawGrace)
-            ? Carbon::parse($rawGrace)
+            ? Carbon::parse($rawGrace)->utc()
             : null;
         $updated = $this->bookingService->extendGracePeriod(
             $booking,

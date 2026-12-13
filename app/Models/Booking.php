@@ -214,15 +214,16 @@ class Booking extends Model
 
         $inflow = (float) $payments
             ->filter(fn ($p) => in_array($p->type, ['dp', 'settlement', 'extension', 'exchange', 'deposit'], true)
-                && ($p->status === null || $p->status !== 'void'))
+                && ($p->status === null || $p->status === 'completed')
+                && ($p->direction === null || $p->direction === 'inflow'))
             ->sum('amount');
 
         $outflow = (float) $payments
-            ->filter(fn ($p) => $p->type === 'refund'
-                && ($p->status === null || $p->status !== 'void'))
+            ->filter(fn ($p) => ($p->type === 'refund' || $p->type === 'deposit_refund' || $p->direction === 'outflow')
+                && ($p->status === null || $p->status === 'completed'))
             ->sum('amount');
 
-        return max(0.0, $inflow - $outflow);
+        return max(0.0, round($inflow - $outflow, 2));
     }
 
     public function getPrimaryItemAttribute(): ?BookingItem

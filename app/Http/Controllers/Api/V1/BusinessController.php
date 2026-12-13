@@ -19,7 +19,9 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Validation\ValidationException;
 
 class BusinessController extends Controller
@@ -1592,16 +1594,14 @@ class BusinessController extends Controller
 
         $targetUser = $targetMember->user;
         if (!empty($targetMember->manager_override_pin)) {
-            if (!$request->filled('current_pin')) {
-                throw ValidationException::withMessages([
-                    'current_pin' => ['PIN Manager saat ini wajib diisi untuk mengubah PIN.'],
-                ]);
-            }
-            if (!Hash::check((string) $request->input('current_pin'), (string) $targetMember->manager_override_pin)) {
-                throw ValidationException::withMessages([
-                    'current_pin' => ['PIN Manager saat ini tidak sesuai.'],
-                ]);
-            }
+            $this->verifyExistingPinWithRateLimit(
+                $user,
+                $targetMember,
+                $request->filled('current_pin') ? (string) $request->input('current_pin') : null,
+                (int) $businessId,
+                $request->ip(),
+                'PIN Manager saat ini wajib diisi untuk mengubah PIN.'
+            );
         }
 
         $targetBranchId = !empty($validated['branch_id'])
@@ -1651,7 +1651,8 @@ class BusinessController extends Controller
                     ]);
                 }
 
-                if (empty($memberBranchIds)) {
+                // Only auto-assign unassigned staff; an admin with 0 branch rows is intentionally business-wide.
+                if (empty($memberBranchIds) && $targetMember->isStaff()) {
                     BranchMember::firstOrCreate([
                         'business_member_id' => $targetMember->id,
                         'affiliate_id' => $targetBranchId,
@@ -1717,6 +1718,24 @@ class BusinessController extends Controller
         }
 
         $targetUser = $targetMember->user;
+        $isSelfRevoke = (string) $targetMember->user_id === (string) $user->id;
+        $isOwnerActor = ($currentMember && $currentMember->isOwner())
+            || (string) $business->owner_id === (string) $user->id
+            || $user->isPlatformAdmin()
+            || $user->isSuperAdmin();
+
+        // Prevent bypassing current_pin by deleting and re-creating one's own PIN.
+        if (!empty($targetMember->manager_override_pin) && ($isSelfRevoke || !$isOwnerActor)) {
+            $this->verifyExistingPinWithRateLimit(
+                $user,
+                $targetMember,
+                $request->filled('current_pin') ? (string) $request->input('current_pin') : null,
+                (int) $businessId,
+                $request->ip(),
+                'PIN Manager saat ini wajib diisi untuk mencabut PIN.'
+            );
+        }
+
         $targetMember->manager_override_pin = null;
         $targetMember->save();
 
@@ -1848,5 +1867,55 @@ class BusinessController extends Controller
             'message' => 'Aturan booking cabang berhasil diperbarui.',
             'data' => $branch->getBookingRules(),
         ]);
+    }
+
+    /**
+     * Verify an existing Manager PIN with brute-force rate limiting (5 attempts / 5 min).
+     */
+    private function verifyExistingPinWithRateLimit(
+        User $actor,
+        BusinessMember $targetMember,
+        ?string $currentPin,
+        int $businessId,
+        ?string $ipAddress,
+        string $missingMessage
+    ): void {
+        if ($currentPin === null || trim($currentPin) === '') {
+            throw ValidationException::withMessages([
+                'current_pin' => [$missingMessage],
+            ]);
+        }
+
+        $throttleKey = sprintf('manager_pin_change:biz_%d:target_%d:actor_%s', $businessId, $targetMember->id, (string) $actor->id);
+        if (RateLimiter::tooManyAttempts($throttleKey, 5)) {
+            $seconds = RateLimiter::availableIn($throttleKey);
+            AuditLogService::log(
+                $actor,
+                'security.pin_brute_force_lockout',
+                'BusinessMember',
+                (string) $targetMember->id,
+                ['seconds_remaining' => $seconds, 'ip' => $ipAddress],
+                null,
+                $ipAddress,
+                null,
+                $businessId
+            );
+
+            throw new HttpResponseException(response()->json([
+                'success' => false,
+                'message' => 'Terlalu banyak percobaan PIN Manager yang salah. Akses PIN dikunci sementara.',
+                'code' => 'PIN_RATE_LIMITED',
+                'retry_after' => $seconds,
+            ], 429));
+        }
+
+        if (!Hash::check($currentPin, (string) $targetMember->manager_override_pin)) {
+            RateLimiter::hit($throttleKey, 300);
+            throw ValidationException::withMessages([
+                'current_pin' => ['PIN Manager saat ini tidak sesuai.'],
+            ]);
+        }
+
+        RateLimiter::clear($throttleKey);
     }
 }

@@ -1194,6 +1194,61 @@ class BookingService
                 ]);
             }
 
+            $previousPinnedAssetId = $lockedBooking->asset_unit_id ? (int) $lockedBooking->asset_unit_id : null;
+            if ($previousPinnedAssetId && $previousPinnedAssetId !== (int) $targetAsset->id) {
+                Asset::withoutGlobalScopes()
+                    ->where('id', $previousPinnedAssetId)
+                    ->where('status', 'reserved')
+                    ->lockForUpdate()
+                    ->update(['status' => 'ready']);
+            }
+
+            // Lock, validate, and mark all attached add-ons and extra primary units as rented too.
+            $extraItems = $lockedBooking->items->filter(function ($item) use ($targetAsset) {
+                $isActive = $item->status === 'active' || $item->status === null;
+                return $isActive && $item->asset_id && (int) $item->asset_id !== (int) $targetAsset->id;
+            });
+            $extraAssetIds = $extraItems->pluck('asset_id')->map(fn ($id) => (int) $id)->unique()->sort()->values()->all();
+            if (!empty($extraAssetIds)) {
+                $extraAssets = Asset::withoutGlobalScopes()
+                    ->whereIn('id', $extraAssetIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
+                foreach ($extraItems as $extraItem) {
+                    $extraAsset = $extraAssets->get((int) $extraItem->asset_id);
+                    if (!$extraAsset
+                        || (int) $extraAsset->affiliate_id !== (int) $lockedBooking->affiliate_id
+                        || ($lockedBooking->business_id && (int) $extraAsset->business_id !== (int) $lockedBooking->business_id)
+                    ) {
+                        throw ValidationException::withMessages([
+                            'asset_unit_id' => ['Unit tambahan pada booking ini tidak berada di cabang yang sama.'],
+                        ]);
+                    }
+                    if (!in_array($extraAsset->status, ['ready', 'reserved'], true)) {
+                        throw ValidationException::withMessages([
+                            'asset_unit_id' => ["Unit tambahan {$extraAsset->asset_code} sedang tidak siap (status: {$extraAsset->status})."],
+                        ]);
+                    }
+                    if (!$this->pricingService->isAssetAvailable($extraAsset, $startAt, $endAt, (int) $lockedBooking->id)) {
+                        throw ValidationException::withMessages([
+                            'asset_unit_id' => ["Unit tambahan {$extraAsset->asset_code} memiliki jadwal sewa lain yang bertabrakan."],
+                        ]);
+                    }
+                }
+
+                foreach ($extraAssets as $extraAsset) {
+                    $extraAsset->update(['status' => 'rented']);
+                }
+                foreach ($extraItems as $extraItem) {
+                    if ($extraItem->status !== 'active') {
+                        $extraItem->update(['status' => 'active']);
+                    }
+                }
+            }
+
             $targetAsset->update(['status' => 'rented']);
 
             $primaryItem = $lockedBooking->items
@@ -1332,7 +1387,7 @@ class BookingService
                     ->update(['status' => 'ready']);
             }
 
-            $paidAmount = (float) $lockedBooking->paid_amount;
+            $paidAmount = $lockedBooking->netPaidAmount();
             $resolvedDisposition = $paidAmount > 0
                 ? ($dpDisposition === 'refunded' ? 'refunded' : 'forfeited')
                 : null;
@@ -1560,7 +1615,7 @@ class BookingService
 
             // Optional DP / partial cash refund (requires active shift + Manager PIN for non-admin staff)
             $lockedBooking->recalculateFinancials(false);
-            $paidAmount = round((float) $lockedBooking->paid_amount, 2);
+            $paidAmount = $lockedBooking->netPaidAmount();
 
             $effectiveRefundAmount = 0.0;
             if ($refundAmount !== null && $refundAmount > 0) {
@@ -3032,7 +3087,7 @@ class BookingService
             $hasOverrideInput = $this->inputFilled($input, 'extension_subtotal') || $this->inputFilled($input, 'additional_fee');
 
             if ($isTargetAddon) {
-                $currentAddonHours = (int) ($targetItem->duration_value ?? $booking->duration_hours);
+                $currentAddonHours = $this->resolveItemDurationHours($targetItem, (int) $booking->duration_hours);
                 $newAddonHours = $currentAddonHours + $signedDelta;
 
                 if ($newAddonHours < 1) {
@@ -3045,9 +3100,17 @@ class BookingService
                 if ($direction === 'increase') {
                     $potentialNewEndAt = Carbon::parse($booking->start_at)->addHours($newAddonHours);
                     if ($potentialNewEndAt->gt($previousEndAt)) {
+                        // Extending booking.end_at extends every active unit, so check all of them.
+                        $activeItems = $booking->activeItems->isNotEmpty() ? $booking->activeItems : $booking->items;
+                        $allAssetIds = $activeItems->pluck('asset_id')->filter()->map(fn ($id) => (int) $id)->all();
+                        $allAssetIds[] = (int) $targetItem->asset_id;
+                        if ($booking->asset_unit_id) {
+                            $allAssetIds[] = (int) $booking->asset_unit_id;
+                        }
+
                         $this->lockAndAssertAssetsAvailableForExtension(
                             $booking,
-                            [$targetItem->asset_id],
+                            array_values(array_unique($allAssetIds)),
                             $previousEndAt,
                             $potentialNewEndAt
                         );
@@ -3089,6 +3152,7 @@ class BookingService
                 }
 
                 $targetItem->update([
+                    'duration_unit' => 'hour',
                     'duration_value' => $newAddonHours,
                     'unit_price' => $newPrice,
                 ]);
@@ -3125,10 +3189,26 @@ class BookingService
                     $this->lockAndAssertAssetsAvailableForExtension($booking, $assetIds, $previousEndAt, $newEndAt);
                 }
 
+                $primaryItems = $booking->items->filter(fn ($it) => ($it->item_type === 'primary' || $it->item_type === null)
+                    && ($it->status === 'active' || $it->status === null))->values();
+                if ($primaryItems->isEmpty()) {
+                    $primaryItems = collect([$targetItem]);
+                }
+
                 $oldPrimarySubtotal = (float) $booking->primary_subtotal;
-                $serverPrimarySubtotal = $this->pricingService->calculateItemPriceForDuration($targetModel, $newBookingHours);
-                $serverPrimaryDelta = $serverPrimarySubtotal - $oldPrimarySubtotal;
-                $standalonePrimaryDelta = $this->pricingService->calculateItemPriceForDuration($targetModel, $hoursDelta);
+                $perItemServerPrices = [];
+                $serverPrimarySubtotal = 0.0;
+                $standalonePrimaryDelta = 0.0;
+                foreach ($primaryItems as $pItem) {
+                    $pModel = $pItem->asset?->model ?? $targetModel;
+                    $pPrice = $this->pricingService->calculateItemPriceForDuration($pModel, $newBookingHours);
+                    $perItemServerPrices[$pItem->id] = $pPrice;
+                    $serverPrimarySubtotal += $pPrice;
+                    $standalonePrimaryDelta += $this->pricingService->calculateItemPriceForDuration($pModel, $hoursDelta);
+                }
+                $serverPrimarySubtotal = round($serverPrimarySubtotal, 2);
+                $standalonePrimaryDelta = round($standalonePrimaryDelta, 2);
+                $serverPrimaryDelta = round($serverPrimarySubtotal - $oldPrimarySubtotal, 2);
 
                 if ($direction === 'increase' && $hasOverrideInput) {
                     $feeDelta = $this->inputFilled($input, 'extension_subtotal')
@@ -3150,24 +3230,39 @@ class BookingService
                         $managerApprovedBy = $matchingManager->id;
                     }
                     $newPrimarySubtotal = $oldPrimarySubtotal + $feeDelta;
+                    foreach ($primaryItems as $pItem) {
+                        $pItem->update([
+                            'duration_unit' => 'hour',
+                            'duration_value' => $newBookingHours,
+                            'unit_price' => $pItem->id === $targetItem->id
+                                ? (float) $pItem->unit_price + $feeDelta
+                                : (float) $pItem->unit_price,
+                        ]);
+                    }
                 } else {
                     $newPrimarySubtotal = $serverPrimarySubtotal;
+                    foreach ($primaryItems as $pItem) {
+                        $pItem->update([
+                            'duration_unit' => 'hour',
+                            'duration_value' => $newBookingHours,
+                            'unit_price' => $perItemServerPrices[$pItem->id],
+                        ]);
+                    }
                 }
 
-                $targetItem->update([
-                    'duration_value' => $newBookingHours,
-                    'unit_price' => $newPrimarySubtotal,
-                ]);
-
                 $booking->primary_subtotal = $newPrimarySubtotal;
+                $booking->duration_unit = 'hour';
+                $booking->duration_value = $newBookingHours;
                 $booking->duration_hours = $newBookingHours;
                 $booking->end_at = $newEndAt;
 
                 if ($direction === 'decrease') {
                     foreach ($booking->items->where('item_type', 'addon') as $addonItem) {
-                        if ($addonItem->duration_value > $newBookingHours) {
+                        $addonHours = $this->resolveItemDurationHours($addonItem, $currentBookingHours);
+                        if ($addonHours > $newBookingHours) {
                             $newAddonPrice = $this->pricingService->calculateItemPriceForDuration($addonItem->asset->model, $newBookingHours);
                             $addonItem->update([
+                                'duration_unit' => 'hour',
                                 'duration_value' => $newBookingHours,
                                 'unit_price' => $newAddonPrice,
                             ]);
@@ -3557,5 +3652,20 @@ class BookingService
         return $this->inputFilled($input, 'payment_method_id')
             || $this->inputFilled($input, 'payment_method')
             || $this->inputFilled($input, 'payment_channel');
+    }
+
+    private function resolveItemDurationHours(BookingItem $item, int $fallbackHours): int
+    {
+        if ($item->duration_value === null) {
+            return max(1, $fallbackHours);
+        }
+
+        $value = (int) $item->duration_value;
+        return match ($item->duration_unit ?? 'hour') {
+            'day' => $value * 24,
+            'week' => $value * 168,
+            'month' => $value * 720,
+            default => $value,
+        };
     }
 }

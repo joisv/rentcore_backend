@@ -16,7 +16,7 @@ class BusinessMembershipResource
      */
     public static function forUser(User $user, bool $includeOperationalPolicies = false): Collection
     {
-        $memberships = BusinessMember::with('business')
+        $memberships = BusinessMember::with(['business', 'branchMembers', 'user'])
             ->where('user_id', $user->id)
             ->where('is_active', true)
             ->get();

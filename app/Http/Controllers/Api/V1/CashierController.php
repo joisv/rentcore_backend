@@ -290,13 +290,22 @@ class CashierController extends Controller
                         'booking' => ['Tidak ada tagihan denda untuk transaksi ini.'],
                     ]);
                 }
+                $collectedDeposit = (float)$lockedBooking->payments()
+                    ->where('type', 'deposit')
+                    ->where(function ($q) {
+                        $q->whereNull('status')->orWhere('status', 'completed');
+                    })
+                    ->sum('amount');
+                $depositOffset = round(min(min($collectedDeposit, (float)$lockedBooking->deposit_fee), (float)$inspection->total_penalty), 2);
+                $netPenaltyDue = max(0.0, round((float)$inspection->total_penalty - $depositOffset, 2));
+
                 $penaltyPaid = (float)$lockedBooking->payments()
                     ->where('type', 'penalty')
                     ->where(function ($q) {
-                        $q->whereNull('status')->orWhere('status', '!=', 'void');
+                        $q->whereNull('status')->orWhere('status', 'completed');
                     })
                     ->sum('amount');
-                $remainingPenalty = max(0, (float)$inspection->total_penalty - $penaltyPaid);
+                $remainingPenalty = max(0.0, round($netPenaltyDue - $penaltyPaid, 2));
 
                 if ($remainingPenalty <= 0) {
                     throw ValidationException::withMessages([
@@ -437,12 +446,11 @@ class CashierController extends Controller
                 $totalPenaltyPaid = (float)$lockedBooking->payments()
                     ->where('type', 'penalty')
                     ->where(function ($q) {
-                        $q->whereNull('status')->orWhere('status', '!=', 'void');
+                        $q->whereNull('status')->orWhere('status', 'completed');
                     })
                     ->sum('amount');
-                $totalPenaltyDue = (float)($lockedBooking->returnInspection?->total_penalty ?? 0.0);
-                $isRentalSettled = $lockedBooking->netPaidAmount() >= (float)$lockedBooking->total_bill;
-                if ($isRentalSettled && $totalPenaltyPaid >= $totalPenaltyDue) {
+                $isRentalSettled = $lockedBooking->netPaidAmount(false) >= (float)$lockedBooking->total_bill;
+                if ($isRentalSettled && $totalPenaltyPaid >= $netPenaltyDue) {
                     $lockedBooking->update(['payment_status' => 'paid']);
                 }
             }

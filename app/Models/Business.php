@@ -217,7 +217,7 @@ class Business extends Model
         ];
     }
 
-    public function getPaymentMethodsConfig(?int $affiliateId = null): array
+    public function getPaymentMethodsConfig(Affiliate|int|null $affiliate = null): array
     {
         $default = [
             'ewallet_enabled' => true,
@@ -238,10 +238,12 @@ class Business extends Model
 
         $config = array_replace_recursive($default, $this->payment_methods_config ?? []);
 
-        if ($affiliateId) {
-            $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
-                ->where('business_id', $this->id)
-                ->find($affiliateId);
+        if ($affiliate !== null) {
+            $branch = $affiliate instanceof Affiliate
+                ? ((int) $affiliate->business_id === (int) $this->id ? $affiliate : null)
+                : Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                    ->where('business_id', $this->id)
+                    ->find($affiliate);
             if ($branch) {
                 if (!empty($branch->payment_methods_config_override)) {
                     $config = array_replace_recursive($config, $branch->payment_methods_config_override);
@@ -260,15 +262,16 @@ class Business extends Model
         return $config;
     }
 
-    public function hasQrisImage(?int $affiliateId = null): bool
+    public function hasQrisImage(Affiliate|int|null $affiliate = null): bool
     {
-        $config = $this->getPaymentMethodsConfig($affiliateId);
+        $config = $this->getPaymentMethodsConfig($affiliate);
         return !empty($config['qris_image_path']);
     }
 
-    public function getQrisImageUrl(?int $affiliateId = null): ?string
+    public function getQrisImageUrl(Affiliate|int|null $affiliate = null): ?string
     {
-        $config = $this->getPaymentMethodsConfig($affiliateId);
+        $affiliateId = $affiliate instanceof Affiliate ? $affiliate->id : $affiliate;
+        $config = $this->getPaymentMethodsConfig($affiliate);
         $path = $config['qris_image_path'] ?? null;
         if (!$path) {
             return null;

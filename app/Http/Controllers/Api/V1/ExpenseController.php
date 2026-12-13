@@ -7,6 +7,7 @@ use App\Models\Affiliate;
 use App\Models\BranchExpense;
 use App\Models\CashDrawerShift;
 use App\Services\AuditLogService;
+use App\Services\IdempotencyService;
 use App\Services\ManagerPinVerificationService;
 use App\Services\ShiftEnforcementService;
 use App\Services\TimezoneService;
@@ -236,105 +237,131 @@ class ExpenseController extends Controller
             }
         }
 
-        // Handle image upload if provided
-        $imagePath = null;
-        if ($request->hasFile('receipt_image')) {
-            $imagePath = $request->file('receipt_image')->store('receipt_expenses', 'local');
-        } elseif (!empty($validated['receipt_image'])) {
-            $photoData = (string) $validated['receipt_image'];
-            if (!preg_match('/^data:image\/(jpeg|jpg|png|webp);base64,/i', $photoData, $matches)) {
-                throw ValidationException::withMessages([
-                    'receipt_image' => ['Format gambar bukti tidak valid. Gunakan JPG, PNG, atau WEBP base64.'],
-                ]);
+        return IdempotencyService::execute(
+            $request,
+            $businessId ? (int) $businessId : (int) $branch->business_id,
+            'expense.store',
+            function () use ($request, $validated, $user, $businessId, $branch, $business, $amount, $status, $approvedBy): JsonResponse {
+                // Handle image upload if provided
+                $imagePath = null;
+                if ($request->hasFile('receipt_image')) {
+                    $imagePath = $request->file('receipt_image')->store('receipt_expenses', 'local');
+                } elseif (!empty($validated['receipt_image'])) {
+                    $photoData = (string) $validated['receipt_image'];
+                    if (!preg_match('/^data:image\/(jpeg|jpg|png|webp);base64,/i', $photoData, $matches)) {
+                        throw ValidationException::withMessages([
+                            'receipt_image' => ['Format gambar bukti tidak valid. Gunakan JPG, PNG, atau WEBP base64.'],
+                        ]);
+                    }
+
+                    $decoded = base64_decode(substr($photoData, strpos($photoData, ',') + 1), true);
+                    if ($decoded === false || strlen($decoded) > 5 * 1024 * 1024) {
+                        throw ValidationException::withMessages([
+                            'receipt_image' => ['Gambar bukti tidak valid atau melebihi 5 MB.'],
+                        ]);
+                    }
+
+                    $ext = strtolower($matches[1]) === 'jpeg' ? 'jpg' : strtolower($matches[1]);
+                    $filename = 'exp_' . time() . '_' . Str::random(8) . '.' . $ext;
+                    $imagePath = 'receipt_expenses/' . $filename;
+                    Storage::disk('local')->put($imagePath, $decoded);
+                }
+
+                $datePrefix = TimezoneService::businessDatePrefix($business);
+                $expenseNumber = sprintf('EXP-%s-%s-%s', $branch->code ?? 'CBG', $datePrefix, strtoupper(substr((string) Str::ulid(), -8)));
+
+                return DB::transaction(function () use (
+                    $validated,
+                    $user,
+                    $businessId,
+                    $branch,
+                    $amount,
+                    $status,
+                    $approvedBy,
+                    $imagePath,
+                    $expenseNumber
+                ): JsonResponse {
+                    $shiftId = null;
+                    $disbursedAt = null;
+                    $finalStatus = $status;
+                    if ($validated['payment_source'] === 'cash_drawer') {
+                        $activeShift = $this->requireOpenCashDrawerShift(
+                            (int)$branch->id,
+                            $businessId ? (int)$businessId : (int)$branch->business_id,
+                            true
+                        );
+                        $shiftId = $activeShift->id;
+                        if ($finalStatus === 'approved') {
+                            $finalStatus = 'disbursed';
+                            $disbursedAt = Carbon::now();
+                        }
+                    }
+
+                    $expense = BranchExpense::create([
+                        'business_id' => $businessId ?? $branch->business_id,
+                        'branch_id' => $branch->id,
+                        'shift_id' => $shiftId,
+                        'expense_number' => $expenseNumber,
+                        'category' => $validated['category'],
+                        'title' => $validated['title'],
+                        'amount' => $amount,
+                        'payment_source' => $validated['payment_source'],
+                        'status' => $finalStatus,
+                        'requested_by' => $user->id,
+                        'approved_by' => $approvedBy,
+                        'disbursed_at' => $disbursedAt,
+                        'receipt_image_path' => $imagePath,
+                        'notes' => $validated['notes'] ?? null,
+                    ]);
+
+                    AuditLogService::log(
+                        $user,
+                        'branch_expense.created',
+                        'BranchExpense',
+                        $expense->expense_number,
+                        [
+                            'title' => $expense->title,
+                            'amount' => $expense->amount,
+                            'category' => $expense->category,
+                            'source' => $expense->payment_source,
+                            'status' => $expense->status,
+                            'branch' => $branch->name,
+                        ]
+                    );
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Pengeluaran cabang berhasil dicatat.',
+                        'data' => [
+                            'id' => $expense->id,
+                            'shift_id' => $expense->shift_id,
+                            'expense_number' => $expense->expense_number,
+                            'amount' => (float)$expense->amount,
+                            'status' => $expense->status,
+                            'payment_source' => $expense->payment_source,
+                            'disbursed_at' => $expense->disbursed_at?->toIso8601String(),
+                        ],
+                    ], 201);
+                });
             }
-
-            $decoded = base64_decode(substr($photoData, strpos($photoData, ',') + 1), true);
-            if ($decoded === false || strlen($decoded) > 5 * 1024 * 1024) {
-                throw ValidationException::withMessages([
-                    'receipt_image' => ['Gambar bukti tidak valid atau melebihi 5 MB.'],
-                ]);
-            }
-
-            $ext = strtolower($matches[1]) === 'jpeg' ? 'jpg' : strtolower($matches[1]);
-            $filename = 'exp_' . time() . '_' . Str::random(8) . '.' . $ext;
-            $imagePath = 'receipt_expenses/' . $filename;
-            Storage::disk('local')->put($imagePath, $decoded);
-        }
-
-        $datePrefix = TimezoneService::businessDatePrefix($business);
-        $expenseNumber = sprintf('EXP-%s-%s-%s', $branch->code ?? 'CBG', $datePrefix, strtoupper(substr((string) Str::ulid(), -8)));
-
-        $shiftId = null;
-        $disbursedAt = null;
-        if ($validated['payment_source'] === 'cash_drawer') {
-            $activeShift = $this->requireOpenCashDrawerShift(
-                (int)$branch->id,
-                $businessId ? (int)$businessId : (int)$branch->business_id
-            );
-            $shiftId = $activeShift->id;
-            if ($status === 'approved') {
-                $status = 'disbursed';
-                $disbursedAt = Carbon::now();
-            }
-        }
-
-        $expense = BranchExpense::create([
-            'business_id' => $businessId ?? $branch->business_id,
-            'branch_id' => $branch->id,
-            'shift_id' => $shiftId,
-            'expense_number' => $expenseNumber,
-            'category' => $validated['category'],
-            'title' => $validated['title'],
-            'amount' => $amount,
-            'payment_source' => $validated['payment_source'],
-            'status' => $status,
-            'requested_by' => $user->id,
-            'approved_by' => $approvedBy,
-            'disbursed_at' => $disbursedAt,
-            'receipt_image_path' => $imagePath,
-            'notes' => $validated['notes'] ?? null,
-        ]);
-
-        AuditLogService::log(
-            $user,
-            'branch_expense.created',
-            'BranchExpense',
-            $expense->expense_number,
-            [
-                'title' => $expense->title,
-                'amount' => $expense->amount,
-                'category' => $expense->category,
-                'source' => $expense->payment_source,
-                'status' => $expense->status,
-                'branch' => $branch->name,
-            ]
         );
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Pengeluaran cabang berhasil dicatat.',
-            'data' => [
-                'id' => $expense->id,
-                'shift_id' => $expense->shift_id,
-                'expense_number' => $expense->expense_number,
-                'amount' => (float)$expense->amount,
-                'status' => $expense->status,
-                'payment_source' => $expense->payment_source,
-                'disbursed_at' => $expense->disbursed_at?->toIso8601String(),
-            ],
-        ], 201);
     }
 
     /**
      * Ensure an open CashDrawerShift exists before binding a cash_drawer expense.
      */
-    protected function requireOpenCashDrawerShift(int $branchId, ?int $businessId = null): CashDrawerShift
+    protected function requireOpenCashDrawerShift(int $branchId, ?int $businessId = null, bool $lock = false): CashDrawerShift
     {
-        $activeShift = CashDrawerShift::where('branch_id', $branchId)
+        $query = CashDrawerShift::where('branch_id', $branchId)
             ->where('status', 'open')
             ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
-            ->latest('opened_at')
-            ->first();
+            ->latest('opened_at');
+
+        if ($lock) {
+            $query->lockForUpdate();
+        }
+
+        $activeShift = $query->first();
 
         if (!$activeShift) {
             throw ValidationException::withMessages([

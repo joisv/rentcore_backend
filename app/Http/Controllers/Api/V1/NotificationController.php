@@ -74,7 +74,10 @@ class NotificationController extends Controller
      */
     private function scopedNotificationsQuery(string $userId, ?int $activeBusinessId): Builder
     {
-        return TenantNotification::with(['affiliate:id,code,name,city'])
+        return TenantNotification::with([
+            'affiliate' => fn ($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->select(['id', 'code', 'name', 'city']),
+        ])
             ->where('user_id', $userId)
             ->where(function (Builder $q) use ($activeBusinessId) {
                 if ($activeBusinessId !== null) {

@@ -95,7 +95,10 @@ class BusinessMember extends Model
             ->orderBy('id');
 
         if (!$this->isOwner()) {
-            $assigned = $this->branchMembers()->pluck('affiliate_id')->map(fn($id) => (int) $id)->all();
+            $assigned = ($this->relationLoaded('branchMembers') ? $this->branchMembers : $this->branchMembers()->get())
+                ->pluck('affiliate_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
             $legacyAffiliateId = $this->user?->affiliate_id;
             if (empty($assigned) && $legacyAffiliateId) {
                 $assigned = [(int) $legacyAffiliateId];
@@ -124,7 +127,7 @@ class BusinessMember extends Model
             'is_central' => (bool) $b->is_central,
             'payment_methods_config_override' => $b->payment_methods_config_override,
             'qris_raw_payload' => $b->qris_raw_payload,
-            'qris_image_url' => $biz?->getQrisImageUrl($b->id),
+            'qris_image_url' => $biz?->getQrisImageUrl($b),
             'is_dynamic_qris_enabled' => (bool) ($b->is_dynamic_qris_enabled ?? false),
             'booking_grace_period_minutes' => (int) ($b->booking_grace_period_minutes ?? 60),
             'booking_auto_noshow' => $b->booking_auto_noshow !== null ? (bool) $b->booking_auto_noshow : true,

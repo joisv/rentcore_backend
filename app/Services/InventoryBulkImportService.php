@@ -15,6 +15,7 @@ use Illuminate\Support\Str;
 
 class InventoryBulkImportService
 {
+    public const MAX_TOTAL_UNITS_PER_IMPORT = 500;
     public function __construct(
         protected NotificationService $notificationService
     ) {}
@@ -167,6 +168,21 @@ class InventoryBulkImportService
                     $seenBatchSerials[$rawSn] = true;
                 }
             }
+
+            $totalUnits = 0;
+            foreach ($items as $item) {
+                if (!is_array($item)) {
+                    continue;
+                }
+                $hasCode = isset($item['unit_code']) && trim((string) $item['unit_code']) !== '';
+                $totalUnits += $hasCode ? 1 : max(1, (int) ($item['quantity'] ?? 1));
+            }
+            if ($totalUnits > self::MAX_TOTAL_UNITS_PER_IMPORT) {
+                $v->errors()->add(
+                    'items',
+                    'Total unit dalam satu kali impor maksimal ' . self::MAX_TOTAL_UNITS_PER_IMPORT . ' unit (diterima: ' . $totalUnits . ' unit).'
+                );
+            }
         });
 
         if ($validator->fails()) {
@@ -233,7 +249,7 @@ class InventoryBulkImportService
             $prefixCounters = [];
             $createdModelsCount = 0;
             $createdUnitsCount = 0;
-            $createdAssets = [];
+            $firstCreatedAssetId = null;
             $createdCodes = [];
 
             foreach ($validatedItems as $item) {
@@ -400,7 +416,7 @@ class InventoryBulkImportService
                         'approved_at' => $requiresApproval ? null : Carbon::now(),
                     ]);
 
-                    $createdAssets[] = $asset;
+                    $firstCreatedAssetId ??= $asset->id;
                     $createdCodes[] = $unitCode;
                     $createdUnitsCount++;
                 }
@@ -414,7 +430,7 @@ class InventoryBulkImportService
                     $createdUnitsCount,
                     $createdModelsCount,
                     $createdCodes,
-                    $createdAssets[0]->id ?? null
+                    $firstCreatedAssetId
                 );
             }
 
@@ -422,7 +438,7 @@ class InventoryBulkImportService
                 $user,
                 $requiresApproval ? 'asset.bulk_import_approval_requested' : 'asset.bulk_imported',
                 'Asset',
-                $createdAssets[0]->id ?? 0,
+                $firstCreatedAssetId ?? 0,
                 [
                     'created_models_count' => $createdModelsCount,
                     'created_units_count' => $createdUnitsCount,
