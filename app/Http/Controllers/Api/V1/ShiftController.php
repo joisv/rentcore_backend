@@ -32,8 +32,7 @@ class ShiftController extends Controller
             $request,
             $businessId ? (int) $businessId : null,
             !$tenantContext->isBranchRestricted(),
-            fallbackCentral: true,
-            fallbackBranchId: $user?->affiliate_id ? (int) $user->affiliate_id : null
+            fallbackSoleBranch: true
         );
         if ($scope['error']) {
             return $scope['error'];

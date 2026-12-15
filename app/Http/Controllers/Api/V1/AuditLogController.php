@@ -43,12 +43,14 @@ class AuditLogController extends Controller
             $query->where('business_id', $businessId);
         }
 
-        // Branch filter
+        // Branch filter (respect explicit query param or active X-Branch-Id unless all_branches=1)
         if ($request->filled('branch_id') || $request->filled('affiliate_id')) {
             $branchId = $request->get('branch_id') ?? $request->get('affiliate_id');
             if ($branchId !== 'all' && $branchId !== '-1') {
                 $query->where('affiliate_id', (int)$branchId);
             }
+        } elseif (!$request->boolean('all_branches') && $tenantContext->hasActiveBranch()) {
+            $query->where('affiliate_id', (int) $tenantContext->getBranchId());
         }
 
         // Action filter

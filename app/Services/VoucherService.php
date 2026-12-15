@@ -27,7 +27,14 @@ class VoucherService
         $tenantContext = app(\App\Tenancy\TenantContext::class);
         $resolvedBusinessId = $businessId ?? $tenantContext->getBusinessId();
 
-        $query = Voucher::withoutGlobalScopes();
+        if ($resolvedBusinessId === null) {
+            throw ValidationException::withMessages([
+                'voucher_code' => ['Kode voucher tidak ditemukan.'],
+            ]);
+        }
+
+        $query = Voucher::withoutGlobalScopes()
+            ->where('business_id', $resolvedBusinessId);
         if ($lockForUpdate) {
             $query->lockForUpdate();
         }
@@ -40,13 +47,6 @@ class VoucherService
         } else {
             $cleanCode = strtoupper(trim((string) $code));
             $query->whereRaw('UPPER(code) = ?', [$cleanCode]);
-        }
-
-        if ($resolvedBusinessId !== null) {
-            $query->where(function ($q) use ($resolvedBusinessId) {
-                $q->where('business_id', $resolvedBusinessId)
-                  ->orWhereNull('business_id');
-            });
         }
 
         $voucher = $query->first();

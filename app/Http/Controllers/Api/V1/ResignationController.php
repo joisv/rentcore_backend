@@ -490,7 +490,7 @@ class ResignationController extends Controller
      */
     public function approveById(Request $request, int $requestId): JsonResponse
     {
-        $resignation = StaffResignationRequest::findOrFail($requestId);
+        $resignation = $this->findResignationWithinUserBusinesses($request->user(), $requestId);
         return $this->approve($request, (int)$resignation->business_id, $requestId);
     }
 
@@ -499,8 +499,27 @@ class ResignationController extends Controller
      */
     public function rejectById(Request $request, int $requestId): JsonResponse
     {
-        $resignation = StaffResignationRequest::findOrFail($requestId);
+        $resignation = $this->findResignationWithinUserBusinesses($request->user(), $requestId);
         return $this->reject($request, (int)$resignation->business_id, $requestId);
+    }
+
+    /**
+     * Restrict by-ID lookup to businesses the caller belongs to or owns (no foreign-tenant 403 oracle),
+     * while still supporting multi-business owners tapping a notification from another active business.
+     */
+    private function findResignationWithinUserBusinesses(User $user, int $requestId): StaffResignationRequest
+    {
+        if ($user->isPlatformAdmin() || $user->isSuperAdmin()) {
+            return StaffResignationRequest::findOrFail($requestId);
+        }
+
+        $memberBizIds = BusinessMember::where('user_id', $user->id)
+            ->where('is_active', true)
+            ->pluck('business_id');
+        $ownedBizIds = Business::where('owner_id', $user->id)->pluck('id');
+        $allowedBizIds = $memberBizIds->merge($ownedBizIds)->unique()->values()->all();
+
+        return StaffResignationRequest::whereIn('business_id', $allowedBizIds)->findOrFail($requestId);
     }
 
     private function isAuthorizedOwner(User $user, Business $business): bool

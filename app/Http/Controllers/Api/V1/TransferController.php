@@ -399,7 +399,8 @@ class TransferController extends Controller
         }
 
         return DB::transaction(function () use ($id, $businessId, $user, $request) {
-            $transfer = InventoryTransfer::where('business_id', $businessId)
+            $transfer = InventoryTransfer::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $businessId)
                 ->where('id', $id)
                 ->lockForUpdate()
                 ->firstOrFail();
@@ -411,7 +412,8 @@ class TransferController extends Controller
                 ], 422);
             }
 
-            $asset = Asset::where('business_id', $businessId)
+            $asset = Asset::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $businessId)
                 ->where('id', $transfer->asset_id)
                 ->lockForUpdate()
                 ->firstOrFail();
@@ -486,7 +488,8 @@ class TransferController extends Controller
         ]);
 
         return DB::transaction(function () use ($id, $businessId, $user, $validated, $request) {
-            $transfer = InventoryTransfer::where('business_id', $businessId)
+            $transfer = InventoryTransfer::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $businessId)
                 ->where('id', $id)
                 ->lockForUpdate()
                 ->firstOrFail();
@@ -498,7 +501,8 @@ class TransferController extends Controller
                 ], 422);
             }
 
-            $asset = Asset::where('business_id', $businessId)
+            $asset = Asset::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                ->where('business_id', $businessId)
                 ->where('id', $transfer->asset_id)
                 ->lockForUpdate()
                 ->firstOrFail();

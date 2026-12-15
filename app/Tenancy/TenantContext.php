@@ -114,7 +114,8 @@ class TenantContext
         bool $fallbackCentral = false,
         ?int $fallbackBranchId = null,
         bool $fallbackFirstBranch = false,
-        int $invalidBranchStatus = 422
+        int $invalidBranchStatus = 422,
+        bool $fallbackSoleBranch = false
     ): array {
         $isAllBranches = $request->boolean('all_branches')
             || in_array((string) $request->get('branch_id'), ['all', '-1'], true)
@@ -169,6 +170,26 @@ class TenantContext
 
             if ($targetBranchId === null && !$isAllBranches) {
                 $targetBranchId = $fallbackBranchId;
+
+                // Unambiguous single-branch businesses auto-select their sole branch; multi-branch
+                // businesses fail closed so an omitted header never silently exposes Cabang Pusat.
+                if ($targetBranchId === null && $fallbackSoleBranch && $businessId) {
+                    $activeBranchIds = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                        ->where('business_id', $businessId)
+                        ->where('is_active', true)
+                        ->limit(2)
+                        ->pluck('id');
+
+                    if ($activeBranchIds->count() === 1) {
+                        $targetBranchId = (int) $activeBranchIds->first();
+                    } elseif ($activeBranchIds->count() > 1) {
+                        return $this->branchScopeError(
+                            422,
+                            'BRANCH_REQUIRED',
+                            'Cabang aktif wajib dipilih atau sertakan all_branches=1 untuk tampilan gabungan.'
+                        );
+                    }
+                }
 
                 if ($targetBranchId === null && $fallbackCentral && $businessId) {
                     $targetBranchId = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)

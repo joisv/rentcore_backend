@@ -113,8 +113,12 @@ class CashierController extends Controller
      */
     public function processPayment(Request $request): JsonResponse
     {
+        $user = $request->user();
+        $tenantContext = app(TenantContext::class);
+        $businessId = $tenantContext->getBusinessId();
+
         $request->validate([
-            'booking_id' => 'required|integer|exists:bookings,id',
+            'booking_id' => 'required|integer',
             'payment_method_id' => 'required_without_all:payment_method,payment_channel|nullable|integer|exists:payment_methods,id',
             'payment_method' => 'nullable|string|max:50',
             'payment_channel' => 'nullable|string|max:50',
@@ -126,7 +130,15 @@ class CashierController extends Controller
             'frp_cleared' => 'nullable|boolean',
             'account_removed' => 'nullable|boolean',
             'is_handover_settlement' => 'nullable|boolean',
-            'asset_unit_id' => 'nullable|integer|exists:assets,id',
+            'asset_unit_id' => [
+                'nullable',
+                'integer',
+                \Illuminate\Validation\Rule::exists('assets', 'id')->where(function ($q) use ($businessId) {
+                    if ($businessId) {
+                        $q->where('business_id', $businessId);
+                    }
+                }),
+            ],
             'collateral_type' => 'nullable|string|max:100',
             'collateral_type_id' => 'nullable|string|max:64',
             'collateral_type_name' => 'nullable|string|max:100',
@@ -136,10 +148,6 @@ class CashierController extends Controller
             'start_now' => 'nullable|boolean',
             'keep_original_end_at' => 'nullable|boolean',
         ]);
-
-        $user = $request->user();
-        $tenantContext = app(TenantContext::class);
-        $businessId = $tenantContext->getBusinessId();
 
         if (!$businessId && (!$user || !$user->isSuperAdmin())) {
             return response()->json([

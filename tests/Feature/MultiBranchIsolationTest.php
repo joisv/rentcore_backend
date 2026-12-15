@@ -333,6 +333,7 @@ class MultiBranchIsolationTest extends TestCase
 
     protected function headersFor(User $user, ?int $businessId = null, ?int $branchId = null): array
     {
+        $this->flushHeaders();
         $this->app['auth']->forgetGuards();
         $token = $user->createToken('iso-test')->plainTextToken;
         $headers = [

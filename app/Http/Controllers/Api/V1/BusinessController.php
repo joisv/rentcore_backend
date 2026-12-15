@@ -235,20 +235,41 @@ class BusinessController extends Controller
     {
         $user = $request->user();
 
-        $isMember = BusinessMember::where('business_id', $id)
+        $member = BusinessMember::where('business_id', $id)
             ->where('user_id', $user->id)
             ->where('is_active', true)
-            ->exists();
+            ->first();
 
-        if (!$isMember && !$user->isPlatformAdmin() && !$user->isSuperAdmin()) {
+        $isPlatform = $user->isPlatformAdmin() || $user->isSuperAdmin();
+        if (!$member && !$isPlatform) {
             return response()->json([
                 'success' => false,
                 'message' => 'Akses bisnis ditolak. Anda bukan anggota aktif dari bisnis ini.',
             ], 403);
         }
 
+        $allowedBranchIds = (!$isPlatform && $member && !$member->isOwner())
+            ? $member->accessibleBranches()->pluck('id')->map(fn ($bid) => (int) $bid)->all()
+            : null;
+        $canViewAllMembers = $isPlatform || ($member && $member->isAdmin());
+
         $business = Business::with([
-            'branches' => fn ($q) => $q->withoutGlobalScope(\App\Scopes\TenantScope::class)->where('business_id', $id),
+            'branches' => function ($q) use ($id, $allowedBranchIds) {
+                $q->withoutGlobalScope(\App\Scopes\TenantScope::class)->where('business_id', $id);
+                if ($allowedBranchIds !== null) {
+                    $q->whereIn('id', $allowedBranchIds);
+                }
+            },
+            'members' => function ($q) use ($canViewAllMembers, $user, $allowedBranchIds) {
+                if (!$canViewAllMembers) {
+                    $q->where('user_id', $user->id);
+                } elseif ($allowedBranchIds !== null) {
+                    $q->where(function ($mq) use ($user, $allowedBranchIds) {
+                        $mq->where('user_id', $user->id)
+                            ->orWhereHas('branchMembers', fn ($bm) => $bm->whereIn('affiliate_id', $allowedBranchIds));
+                    });
+                }
+            },
             'members.user',
         ])->findOrFail($id);
 
@@ -282,7 +303,12 @@ class BusinessController extends Controller
             ], 403);
         }
 
-        $branches = Affiliate::where('business_id', $businessId)
+        $branchesQuery = Affiliate::where('business_id', $businessId);
+        if ($context->isBranchRestricted()) {
+            $branchesQuery->whereIn('id', $context->getAllowedBranchIds());
+        }
+
+        $branches = $branchesQuery
             ->orderBy('is_central', 'desc')
             ->orderBy('name', 'asc')
             ->get();
@@ -761,22 +787,39 @@ class BusinessController extends Controller
         }
         $user = $request->user();
 
-        $isMember = BusinessMember::where('business_id', $businessId)
+        $currentMember = BusinessMember::where('business_id', $businessId)
             ->where('user_id', $user->id)
             ->where('is_active', true)
-            ->exists();
+            ->first();
 
-        if (!$isMember && !$user->isPlatformAdmin() && !$user->isSuperAdmin()) {
+        $isPlatform = $user->isPlatformAdmin() || $user->isSuperAdmin();
+        if (!$currentMember && !$isPlatform) {
             return response()->json([
                 'success' => false,
                 'message' => 'Akses ditolak. Anda bukan anggota aktif dari bisnis ini.',
             ], 403);
         }
 
-        $members = BusinessMember::with(['user', 'branchMembers.branch'])
-            ->where('business_id', $businessId)
-            ->orderBy('id', 'asc')
-            ->get();
+        if (!$isPlatform && !$currentMember->isAdmin()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Hanya Owner atau Admin yang berwenang melihat daftar anggota bisnis.',
+                'code' => 'FORBIDDEN',
+            ], 403);
+        }
+
+        $membersQuery = BusinessMember::with(['user', 'branchMembers.branch'])
+            ->where('business_id', $businessId);
+
+        if ($context->isBranchRestricted()) {
+            $allowedBranchIds = $context->getAllowedBranchIds();
+            $membersQuery->where(function ($q) use ($user, $allowedBranchIds) {
+                $q->where('user_id', $user->id)
+                    ->orWhereHas('branchMembers', fn ($bm) => $bm->whereIn('affiliate_id', $allowedBranchIds));
+            });
+        }
+
+        $members = $membersQuery->orderBy('id', 'asc')->get();
 
         return response()->json([
             'success' => true,

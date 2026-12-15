@@ -50,6 +50,36 @@ class ProductController extends Controller
     }
 
     /**
+     * Resolve branch filter for product unit counts/listings.
+     *
+     * @return array{0: int|null, 1: JsonResponse|null}
+     */
+    protected function resolveProductBranchScope(Request $request): array
+    {
+        $tenantContext = app(\App\Tenancy\TenantContext::class);
+        $businessId = $tenantContext->getBusinessId();
+
+        // Restricted staff stay locked to their assigned branch even if all_branches=1 is sent.
+        if ($tenantContext->isBranchRestricted()) {
+            return [$tenantContext->getBranchId(), null];
+        }
+
+        $scope = $tenantContext->resolveBranchScope(
+            $request,
+            $businessId ? (int) $businessId : null,
+            true,
+            false,
+            false,
+            null,
+            false,
+            422,
+            false
+        );
+
+        return [$scope['branch_id'], $scope['error']];
+    }
+
+    /**
      * List all rental products (models) with filters and pricing tiers.
      */
     public function index(Request $request): JsonResponse
@@ -59,10 +89,9 @@ class ProductController extends Controller
         // based on the authoritative current branch (assets.affiliate_id), so transferred units
         // count only at their destination. Pass all_branches=1 for a business-wide view
         // (only honored for members who are not branch-restricted).
-        $tenantContext = app(\App\Tenancy\TenantContext::class);
-        $countBranchId = $tenantContext->getBranchId();
-        if ($request->boolean('all_branches') && !$tenantContext->isBranchRestricted()) {
-            $countBranchId = null;
+        [$countBranchId, $branchError] = $this->resolveProductBranchScope($request);
+        if ($branchError) {
+            return $branchError;
         }
 
         $query = AssetModel::with(['category', 'pricingTiers' => function ($q) {
@@ -137,10 +166,9 @@ class ProductController extends Controller
      */
     public function show(Request $request, int $id): JsonResponse
     {
-        $tenantContext = app(\App\Tenancy\TenantContext::class);
-        $branchId = $tenantContext->getBranchId();
-        if ($request->boolean('all_branches') && !$tenantContext->isBranchRestricted()) {
-            $branchId = null;
+        [$branchId, $branchError] = $this->resolveProductBranchScope($request);
+        if ($branchError) {
+            return $branchError;
         }
         $branchFilter = function ($q) use ($branchId) {
             if ($branchId) {
@@ -641,7 +669,7 @@ class ProductController extends Controller
     public function calculatePrice(Request $request): JsonResponse
     {
         $request->validate([
-            'model_id' => 'required|exists:asset_models,id',
+            'model_id' => 'required|integer',
             'duration_unit' => 'required|in:hour,day,week,month',
             'duration_value' => 'required|integer|min:1',
             'start_at' => 'nullable|date',

@@ -80,9 +80,10 @@ class BookingController extends Controller
             $canAccessConsolidated,
             false,
             false,
-            $user?->affiliate_id ? (int) $user->affiliate_id : null,
-            true,
-            404
+            null,
+            false,
+            404,
+            true
         );
         if ($scope['error']) {
             return $scope['error'];
@@ -94,6 +95,8 @@ class BookingController extends Controller
             $query->withoutGlobalScope(\App\Scopes\TenantScope::class);
             if ($businessId) {
                 $query->where('bookings.business_id', $businessId);
+            } elseif (!$isSuperAdmin) {
+                $query->whereRaw('0 = 1');
             }
             if ($branchId !== null) {
                 $query->where('bookings.affiliate_id', (int) $branchId);
@@ -217,7 +220,15 @@ class BookingController extends Controller
                     }
                 }),
             ],
-            'affiliate_id' => 'nullable|integer|exists:affiliates,id',
+            'affiliate_id' => [
+                'nullable',
+                'integer',
+                \Illuminate\Validation\Rule::exists('affiliates', 'id')->where(function ($q) use ($businessId) {
+                    if ($businessId) {
+                        $q->where('business_id', $businessId);
+                    }
+                }),
+            ],
             'customer_name' => 'required|string|max:150',
             'customer_phone' => 'required|string|max:30',
             'customer_email' => 'nullable|email',
@@ -226,33 +237,13 @@ class BookingController extends Controller
             'identity_number' => 'nullable|string|max:100',
             'identity_photo' => 'nullable',
             'identity_photo_base64' => 'nullable|string',
-            'asset_model_id' => [
-                'nullable',
-                'integer',
-                \Illuminate\Validation\Rule::exists('asset_models', 'id')->where(function ($q) use ($businessId) {
-                    if ($businessId) {
-                        $q->where(function ($sub) use ($businessId) {
-                            $sub->where('business_id', $businessId)->orWhereNull('business_id');
-                        });
-                    }
-                }),
-            ],
-            'device_model_id' => [
-                'nullable',
-                'integer',
-                \Illuminate\Validation\Rule::exists('asset_models', 'id')->where(function ($q) use ($businessId) {
-                    if ($businessId) {
-                        $q->where(function ($sub) use ($businessId) {
-                            $sub->where('business_id', $businessId)->orWhereNull('business_id');
-                        });
-                    }
-                }),
-            ],
-            'asset_unit_id' => 'nullable|integer|exists:assets,id',
+            'asset_model_id' => 'nullable|integer',
+            'device_model_id' => 'nullable|integer',
+            'asset_unit_id' => 'nullable|integer',
             'asset_ids' => ($isScheduled ? 'nullable' : 'required') . '|array' . ($isScheduled ? '' : '|min:1'),
-            'asset_ids.*' => 'integer|exists:assets,id',
+            'asset_ids.*' => 'integer',
             'addon_asset_ids' => 'nullable|array',
-            'addon_asset_ids.*' => 'integer|exists:assets,id',
+            'addon_asset_ids.*' => 'integer',
             'duration_hours' => 'nullable|integer|min:1',
             'duration_unit' => 'nullable|string|in:hour,day,week,month',
             'duration_value' => 'nullable|integer|min:1',
@@ -317,7 +308,9 @@ class BookingController extends Controller
                     ->where('idempotency_key', $idempotencyKey)
                     ->first();
                 $existingBooking = $existingTx?->booking_id
-                    ? Booking::withoutGlobalScopes()->find($existingTx->booking_id)
+                    ? Booking::withoutGlobalScopes()
+                        ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
+                        ->find($existingTx->booking_id)
                     : null;
             }
 
@@ -559,7 +552,7 @@ class BookingController extends Controller
         }
 
         $validated = $request->validate([
-            'booking_item_id' => 'nullable|integer|exists:booking_items,id',
+            'booking_item_id' => 'nullable|integer',
             'hours_delta' => 'required|integer|min:1|max:168',
             'direction' => 'required|string|in:increase,decrease,extend,reduce',
             'adjustment_type' => 'nullable|string|in:increase,decrease,extend,reduce',
@@ -704,9 +697,16 @@ class BookingController extends Controller
             $request->merge(['new_asset_id' => $request->input('new_unit_id')]);
         }
 
+        $bizId = app(\App\Tenancy\TenantContext::class)->getBusinessId();
+        $scopedAssetRule = \Illuminate\Validation\Rule::exists('assets', 'id')->where(function ($q) use ($bizId) {
+            if ($bizId) {
+                $q->where('business_id', $bizId);
+            }
+        });
+
         $request->validate([
-            'old_asset_id' => 'required|integer|exists:assets,id',
-            'new_asset_id' => 'required|integer|exists:assets,id',
+            'old_asset_id' => ['required', 'integer', $scopedAssetRule],
+            'new_asset_id' => ['required', 'integer', $scopedAssetRule],
             'reported_issue_category' => [
                 'required',
                 'string',
@@ -797,9 +797,16 @@ class BookingController extends Controller
      */
     public function checkIn(Request $request, int $id): JsonResponse
     {
+        $bizId = app(\App\Tenancy\TenantContext::class)->getBusinessId();
+        $scopedAssetRule = \Illuminate\Validation\Rule::exists('assets', 'id')->where(function ($q) use ($bizId) {
+            if ($bizId) {
+                $q->where('business_id', $bizId);
+            }
+        });
+
         $validated = $request->validate([
-            'asset_unit_id' => 'nullable|integer|exists:assets,id',
-            'asset_id' => 'nullable|integer|exists:assets,id',
+            'asset_unit_id' => ['nullable', 'integer', $scopedAssetRule],
+            'asset_id' => ['nullable', 'integer', $scopedAssetRule],
             'collateral_type' => 'nullable|string|max:100',
             'collateral_type_id' => 'nullable|string|max:64',
             'collateral_type_name' => 'nullable|string|max:100',

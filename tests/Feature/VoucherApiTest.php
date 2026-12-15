@@ -500,8 +500,11 @@ class VoucherApiTest extends TestCase
         $resMatch->assertStatus(200)
             ->assertJsonPath('data.valid', true);
 
-        // 2. Validation with mismatch branch (Affiliate B)
-        $resMismatch = $this->withHeader('Authorization', "Bearer {$token}")
+        // 2. Validation with mismatch branch (Affiliate B) as Owner -> 422 voucher branch mismatch
+        $ownerToken = $this->owner->createToken('OwnerTest')->plainTextToken;
+        $this->flushHeaders();
+        auth()->forgetGuards();
+        $resMismatch = $this->withHeader('Authorization', "Bearer {$ownerToken}")
             ->withHeader('X-Business-Id', (string) $this->business->id)
             ->postJson('/api/v1/vouchers/validate', [
                 'code' => 'BRANCH-GNT',
@@ -540,8 +543,11 @@ class VoucherApiTest extends TestCase
             ]);
         $resA->assertStatus(200)->assertJsonPath('data.valid', true);
 
-        // Valid on Branch B
-        $resB = $this->withHeader('Authorization', "Bearer {$token}")
+        // Valid on Branch B (as Owner operating on Branch B)
+        $ownerToken = $this->owner->createToken('OwnerTest')->plainTextToken;
+        $this->flushHeaders();
+        auth()->forgetGuards();
+        $resB = $this->withHeader('Authorization', "Bearer {$ownerToken}")
             ->withHeader('X-Business-Id', (string) $this->business->id)
             ->postJson('/api/v1/vouchers/validate', [
                 'code' => 'BIZ-WIDE',

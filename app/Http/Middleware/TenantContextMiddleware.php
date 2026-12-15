@@ -201,15 +201,23 @@ class TenantContextMiddleware
             }
         }
 
-        // Validate explicit branch_id query/body param for branch-restricted users
+        // Validate explicit branch_id (and GET affiliate_id) params for branch-restricted users
         // (except /transfers/recipients where branch_id specifies the destination branch to look up recipients).
         $rawParamBranch = $request->input('branch_id');
         $trimmedParamBranch = ($rawParamBranch !== null && !is_array($rawParamBranch)) ? trim((string) $rawParamBranch) : '';
         $hasNumericParamBranch = $trimmedParamBranch !== '' && ctype_digit($trimmedParamBranch) && (int) $trimmedParamBranch > 0;
         $isTransferRecipientsLookup = $request->isMethod('GET') && str_ends_with($request->path(), 'transfers/recipients');
 
-        if ($isBranchRestricted && $hasNumericParamBranch && !$isTransferRecipientsLookup) {
-            if (!in_array((int) $trimmedParamBranch, $allowedBranches, true)) {
+        $rawGetAffiliate = $request->isMethod('GET') ? $request->query('affiliate_id') : null;
+        $trimmedGetAffiliate = ($rawGetAffiliate !== null && !is_array($rawGetAffiliate)) ? trim((string) $rawGetAffiliate) : '';
+        $hasNumericGetAffiliate = $trimmedGetAffiliate !== '' && ctype_digit($trimmedGetAffiliate) && (int) $trimmedGetAffiliate > 0;
+
+        $explicitParamBranchId = ($hasNumericParamBranch && !$isTransferRecipientsLookup)
+            ? (int) $trimmedParamBranch
+            : ($hasNumericGetAffiliate ? (int) $trimmedGetAffiliate : null);
+
+        if ($isBranchRestricted && $explicitParamBranchId !== null) {
+            if (!in_array($explicitParamBranchId, $allowedBranches, true)) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.',
@@ -218,11 +226,12 @@ class TenantContextMiddleware
             }
         }
 
-        // Resolve effective branch model for TenantContext
+        // Resolve effective branch model for TenantContext (matching resolveBranchScope precedence:
+        // explicit valid branch_id/affiliate_id param overrides X-Branch-Id header).
         $branch = null;
         if ($isBranchRestricted) {
-            $resolvedBranchId = $headerBranchModel?->id
-                ?? ($hasNumericParamBranch && !$isTransferRecipientsLookup ? (int) $trimmedParamBranch : null)
+            $resolvedBranchId = $explicitParamBranchId
+                ?? $headerBranchModel?->id
                 ?? $allowedBranches[0];
 
             $branch = ($headerBranchModel && (int) $headerBranchModel->id === (int) $resolvedBranchId)
@@ -241,20 +250,16 @@ class TenantContextMiddleware
                 ], 403);
             }
         } elseif (!$isAllBranches) {
-            if ($headerBranchModel) {
+            if ($explicitParamBranchId !== null) {
+                $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
+                    ->where('id', $explicitParamBranchId)
+                    ->where('business_id', $business->id)
+                    ->where('is_active', true)
+                    ->first();
+            }
+
+            if (!$branch && $headerBranchModel) {
                 $branch = $headerBranchModel;
-            } elseif ($hasNumericParamBranch && !$isTransferRecipientsLookup) {
-                $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
-                    ->where('id', (int) $trimmedParamBranch)
-                    ->where('business_id', $business->id)
-                    ->where('is_active', true)
-                    ->first();
-            } elseif ($request->isMethod('GET') && is_numeric($request->get('affiliate_id'))) {
-                $branch = Affiliate::withoutGlobalScope(\App\Scopes\TenantScope::class)
-                    ->where('id', (int) $request->get('affiliate_id'))
-                    ->where('business_id', $business->id)
-                    ->where('is_active', true)
-                    ->first();
             }
         }
 

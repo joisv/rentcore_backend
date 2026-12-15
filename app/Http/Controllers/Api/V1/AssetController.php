@@ -36,7 +36,7 @@ class AssetController extends Controller
         Request $request,
         ?int $businessId,
         bool $requireSpecificBranch = false,
-        bool $fallbackCentralWhenUnrestricted = false
+        bool $fallbackSoleBranchWhenUnrestricted = false
     ): array {
         $tenantContext = app(\App\Tenancy\TenantContext::class);
 
@@ -53,7 +53,11 @@ class AssetController extends Controller
             $businessId,
             !$tenantContext->isBranchRestricted(),
             $requireSpecificBranch,
-            $fallbackCentralWhenUnrestricted
+            false,
+            null,
+            false,
+            422,
+            $fallbackSoleBranchWhenUnrestricted
         );
 
         return [$scope['branch_id'], $scope['error']];
@@ -396,7 +400,7 @@ class AssetController extends Controller
             }
         }
 
-        $model = AssetModel::withoutGlobalScopes()->find($request->model_id);
+        $model = AssetModel::find($request->model_id);
         $serialRule = ($model && $model->has_serial_number === false)
             ? 'nullable'
             : 'required';
@@ -507,10 +511,8 @@ class AssetController extends Controller
         $tenantContext = app(\App\Tenancy\TenantContext::class);
         $businessId = $tenantContext->getBusinessId();
 
-        $asset = Asset::with(['model.category', 'affiliate', 'submitter:id,name'])->findOrFail($id);
-        $assetBusinessId = (int) ($asset->business_id ?? $businessId);
-        $business = $assetBusinessId ? Business::find($assetBusinessId) : null;
-        $member = $tenantContext->getMember() ?? ($assetBusinessId && $user ? $user->getBusinessMembership($assetBusinessId) : null);
+        $business = $businessId ? Business::find($businessId) : null;
+        $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
 
         $isOwner = ($member && $member->isOwner())
             || ($business && $user && (string) $business->owner_id === (string) $user->id)
@@ -523,6 +525,12 @@ class AssetController extends Controller
                 'code' => 'OWNER_REQUIRED',
             ], 403);
         }
+
+        // Owners may approve branch submissions from global notifications regardless of active X-Branch-Id.
+        $asset = Asset::withoutGlobalScope(\App\Scopes\TenantScope::class)
+            ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
+            ->with(['model.category', 'affiliate', 'submitter:id,name'])
+            ->findOrFail($id);
 
         if ($asset->status !== 'pending_approval') {
             return response()->json([
@@ -572,10 +580,8 @@ class AssetController extends Controller
         $tenantContext = app(\App\Tenancy\TenantContext::class);
         $businessId = $tenantContext->getBusinessId();
 
-        $asset = Asset::with(['model.category', 'affiliate', 'submitter:id,name'])->findOrFail($id);
-        $assetBusinessId = (int) ($asset->business_id ?? $businessId);
-        $business = $assetBusinessId ? Business::find($assetBusinessId) : null;
-        $member = $tenantContext->getMember() ?? ($assetBusinessId && $user ? $user->getBusinessMembership($assetBusinessId) : null);
+        $business = $businessId ? Business::find($businessId) : null;
+        $member = $tenantContext->getMember() ?? ($businessId && $user ? $user->getBusinessMembership($businessId) : null);
 
         $isOwner = ($member && $member->isOwner())
             || ($business && $user && (string) $business->owner_id === (string) $user->id)
@@ -588,6 +594,11 @@ class AssetController extends Controller
                 'code' => 'OWNER_REQUIRED',
             ], 403);
         }
+
+        $asset = Asset::withoutGlobalScope(\App\Scopes\TenantScope::class)
+            ->when($businessId, fn ($q) => $q->where('business_id', $businessId))
+            ->with(['model.category', 'affiliate', 'submitter:id,name'])
+            ->findOrFail($id);
 
         if ($asset->status !== 'pending_approval') {
             return response()->json([
@@ -840,9 +851,19 @@ class AssetController extends Controller
             $request->merge(['asset_ids' => [$id]]);
         }
 
+        $tenantContext = app(\App\Tenancy\TenantContext::class);
+        $businessId = $tenantContext->getBusinessId();
+
         $request->validate([
             'asset_ids' => 'required|array|min:1',
-            'asset_ids.*' => 'integer|exists:assets,id',
+            'asset_ids.*' => [
+                'integer',
+                Rule::exists('assets', 'id')->where(function ($q) use ($businessId) {
+                    if ($businessId) {
+                        $q->where('business_id', $businessId);
+                    }
+                }),
+            ],
             'start_at' => 'required|date',
             'end_at' => 'required|date|after:start_at',
         ]);
@@ -853,9 +874,6 @@ class AssetController extends Controller
 
         $results = [];
         $allAvailable = true;
-
-        $tenantContext = app(\App\Tenancy\TenantContext::class);
-        $businessId = $tenantContext->getBusinessId();
 
         [$branchId, $branchError] = $this->resolveAuthorizedBranchId(
             $request,

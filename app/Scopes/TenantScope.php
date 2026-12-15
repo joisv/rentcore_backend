@@ -20,35 +20,10 @@ class TenantScope implements Scope
         if ($context->hasActiveBusiness()) {
             $builder->where($table . '.business_id', $context->getBusinessId());
 
-            if ($context->isBranchRestricted()) {
-                $branchId = $context->getBranchId();
-                $fillable = $model->getFillable();
-
-                if ($model instanceof \App\Models\InventoryTransfer) {
-                    $builder->where(function ($q) use ($table, $branchId) {
-                        $q->where($table . '.from_affiliate_id', $branchId)
-                          ->orWhere($table . '.to_affiliate_id', $branchId);
-                    });
-                } elseif ($model instanceof \App\Models\PaymentTransaction) {
-                    $builder->where(function ($q) use ($table, $branchId) {
-                        $q->where($table . '.branch_id', $branchId)
-                          ->orWhere(function ($fallback) use ($table, $branchId) {
-                              $fallback->whereNull($table . '.branch_id')
-                                       ->whereHas('booking', fn ($bq) => $bq->where('affiliate_id', $branchId));
-                          });
-                    });
-                } elseif (in_array('affiliate_id', $fillable, true)) {
-                    if ($model instanceof \App\Models\Voucher) {
-                        $builder->where(function ($q) use ($table, $branchId) {
-                            $q->whereNull($table . '.affiliate_id')
-                              ->orWhere($table . '.affiliate_id', $branchId);
-                        });
-                    } else {
-                        $builder->where($table . '.affiliate_id', $branchId);
-                    }
-                } elseif (in_array('branch_id', $fillable, true)) {
-                    $builder->where($table . '.branch_id', $branchId);
-                }
+            // Enforce active branch isolation for every role whenever a specific branch is bound;
+            // consolidated Owner requests leave branch null.
+            if ($context->hasActiveBranch()) {
+                $this->applyBranchFilter($builder, $model, $table, (int) $context->getBranchId());
             }
             return;
         }
@@ -68,39 +43,77 @@ class TenantScope implements Scope
         if ($user && $user->affiliate_id) {
             $legacyBusinessId = \App\Models\Affiliate::withoutGlobalScopes()
                 ->where('id', $user->affiliate_id)
+                ->where('is_active', true)
                 ->value('business_id');
 
-            $appliedScope = false;
+            $hasDeactivatedMembership = $legacyBusinessId
+                && \App\Models\BusinessMember::where('business_id', $legacyBusinessId)
+                    ->where('user_id', $user->id)
+                    ->where('is_active', false)
+                    ->exists();
 
-            if ($legacyBusinessId && in_array('business_id', $model->getFillable())) {
-                $builder->where($table . '.business_id', $legacyBusinessId);
-                $appliedScope = true;
-            }
+            if ($legacyBusinessId && !$hasDeactivatedMembership) {
+                $appliedScope = false;
 
-            if ($model instanceof \App\Models\InventoryTransfer) {
-                $builder->where(function ($q) use ($user) {
-                    $q->where('from_affiliate_id', $user->affiliate_id)
-                      ->orWhere('to_affiliate_id', $user->affiliate_id);
-                });
-                $appliedScope = true;
-            } elseif (in_array('affiliate_id', $model->getFillable())) {
-                if ($model instanceof \App\Models\Voucher) {
-                    $builder->where(function ($q) use ($table, $user) {
-                        $q->whereNull($table . '.affiliate_id')
-                          ->orWhere($table . '.affiliate_id', $user->affiliate_id);
-                    });
-                } else {
-                    $builder->where($table . '.affiliate_id', $user->affiliate_id);
+                if (in_array('business_id', $model->getFillable(), true)) {
+                    $builder->where($table . '.business_id', $legacyBusinessId);
+                    $appliedScope = true;
                 }
-                $appliedScope = true;
-            }
 
-            if ($appliedScope) {
-                return;
+                if ($this->applyBranchFilter($builder, $model, $table, (int) $user->affiliate_id)) {
+                    $appliedScope = true;
+                }
+
+                if ($appliedScope) {
+                    return;
+                }
             }
         }
 
         // FAIL CLOSED: If no active business context and not superadmin, return 0 rows
         $builder->whereRaw('0 = 1');
+    }
+
+    private function applyBranchFilter(Builder $builder, Model $model, string $table, int $branchId): bool
+    {
+        $fillable = $model->getFillable();
+
+        if ($model instanceof \App\Models\InventoryTransfer) {
+            $builder->where(function ($q) use ($table, $branchId) {
+                $q->where($table . '.from_affiliate_id', $branchId)
+                  ->orWhere($table . '.to_affiliate_id', $branchId);
+            });
+            return true;
+        }
+
+        if ($model instanceof \App\Models\PaymentTransaction) {
+            $builder->where(function ($q) use ($table, $branchId) {
+                $q->where($table . '.branch_id', $branchId)
+                  ->orWhere(function ($fallback) use ($table, $branchId) {
+                      $fallback->whereNull($table . '.branch_id')
+                               ->whereHas('booking', fn ($bq) => $bq->where('affiliate_id', $branchId));
+                  });
+            });
+            return true;
+        }
+
+        if (in_array('affiliate_id', $fillable, true)) {
+            if ($model instanceof \App\Models\Voucher) {
+                $builder->where(function ($q) use ($table, $branchId) {
+                    $q->whereNull($table . '.affiliate_id')
+                      ->orWhere($table . '.affiliate_id', $branchId);
+                });
+            } else {
+                $builder->where($table . '.affiliate_id', $branchId);
+            }
+            return true;
+        }
+
+        if (in_array('branch_id', $fillable, true)) {
+            $builder->where($table . '.branch_id', $branchId);
+            return true;
+        }
+
+        return false;
     }
 }

@@ -280,8 +280,15 @@ class BookingAvailabilityService
         ?Carbon $startOverride = null,
         ?Carbon $endOverride = null
     ): Collection {
+        $effectiveBusinessId = $booking->business_id
+            ? (int) $booking->business_id
+            : $this->resolveBranchBusinessId((int) $booking->affiliate_id);
+        if (!$effectiveBusinessId) {
+            return collect();
+        }
+
         $activeTransferAssetIds = InventoryTransfer::withoutGlobalScopes()
-            ->when($booking->business_id, fn ($q) => $q->where('business_id', $booking->business_id))
+            ->where('business_id', $effectiveBusinessId)
             ->whereIn('status', ['pending', 'in_transit'])
             ->pluck('asset_id')
             ->filter()
@@ -290,7 +297,7 @@ class BookingAvailabilityService
 
         $query = Asset::withoutGlobalScopes()
             ->with(['model.category', 'affiliate'])
-            ->when($booking->business_id, fn ($q) => $q->where('business_id', $booking->business_id))
+            ->where('business_id', $effectiveBusinessId)
             ->where('affiliate_id', $booking->affiliate_id)
             ->where('status', 'ready')
             ->when(!empty($activeTransferAssetIds), fn ($q) => $q->whereNotIn('id', $activeTransferAssetIds));
@@ -344,8 +351,15 @@ class BookingAvailabilityService
             return false;
         }
 
+        $effectiveBusinessId = $asset->business_id
+            ? (int) $asset->business_id
+            : $this->resolveBranchBusinessId((int) $asset->affiliate_id);
+        if (!$effectiveBusinessId) {
+            return false;
+        }
+
         $hasActiveTransfer = InventoryTransfer::withoutGlobalScopes()
-            ->when($asset->business_id, fn ($q) => $q->where('business_id', $asset->business_id))
+            ->where('business_id', $effectiveBusinessId)
             ->where('asset_id', $asset->id)
             ->whereIn('status', ['pending', 'in_transit'])
             ->exists();
@@ -378,8 +392,20 @@ class BookingAvailabilityService
             ];
         }
 
+        $effectiveBusinessId = $asset->business_id
+            ? (int) $asset->business_id
+            : $this->resolveBranchBusinessId((int) $asset->affiliate_id);
+        if (!$effectiveBusinessId) {
+            return [
+                'is_available' => false,
+                'conflict_reason' => "Konteks bisnis perangkat {$asset->asset_code} ({$modelName}) tidak valid.",
+                'conflict_start' => null,
+                'conflict_end' => null,
+            ];
+        }
+
         $hasActiveTransfer = InventoryTransfer::withoutGlobalScopes()
-            ->when($asset->business_id, fn ($q) => $q->where('business_id', $asset->business_id))
+            ->where('business_id', $effectiveBusinessId)
             ->where('asset_id', $asset->id)
             ->whereIn('status', ['pending', 'in_transit'])
             ->exists();
@@ -529,8 +555,15 @@ class BookingAvailabilityService
         $endAtUtc = $endAt->copy()->utc();
         $now = Carbon::now()->utc();
 
+        $effectiveBusinessId = $asset->business_id
+            ? (int) $asset->business_id
+            : $this->resolveBranchBusinessId((int) $asset->affiliate_id);
+        if (!$effectiveBusinessId) {
+            return null;
+        }
+
         $query = Booking::withoutGlobalScopes()
-            ->when($asset->business_id, fn ($q) => $q->where('business_id', $asset->business_id))
+            ->where('business_id', $effectiveBusinessId)
             ->when($asset->affiliate_id, fn ($q) => $q->where('affiliate_id', $asset->affiliate_id))
             ->whereIn('status', self::ACTIVE_RESERVATION_STATUSES)
             ->whereNotIn('status', self::INACTIVE_RESERVATION_STATUSES)
@@ -643,8 +676,13 @@ class BookingAvailabilityService
         $endAtUtc = $endAt->copy()->utc();
         $now = Carbon::now()->utc();
 
+        $effectiveBusinessId = $businessId ?? $this->resolveBranchBusinessId($branchId);
+        if (!$effectiveBusinessId) {
+            return collect();
+        }
+
         return Booking::withoutGlobalScopes()
-            ->when($businessId !== null, fn ($q) => $q->where('business_id', $businessId))
+            ->where('business_id', $effectiveBusinessId)
             ->where('affiliate_id', $branchId)
             ->whereIn('status', self::ACTIVE_RESERVATION_STATUSES)
             ->whereNotIn('status', self::INACTIVE_RESERVATION_STATUSES)

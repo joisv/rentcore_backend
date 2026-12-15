@@ -401,6 +401,13 @@ class VoucherController extends Controller
 
         if ($affiliateId !== null && $affiliateId !== '') {
             $affiliateIdInt = (int) $affiliateId;
+            if ($tenantContext->isBranchRestricted() && !$tenantContext->canAccessBranch($affiliateIdInt)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Akses cabang ditolak. Anda tidak ditugaskan di cabang ini.',
+                    'code' => 'BRANCH_ACCESS_DENIED',
+                ], 403);
+            }
             if ($businessId) {
                 $validBranch = \App\Models\Affiliate::withoutGlobalScopes()
                     ->where('id', $affiliateIdInt)
