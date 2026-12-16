@@ -36,6 +36,28 @@ class LegalPagesTest extends TestCase
             ->assertSee('7 hari');
     }
 
+    public function test_public_homepage_renders_sewakasir_info_for_google_oauth_verification(): void
+    {
+        $this->get('/')
+            ->assertOk()
+            ->assertSee('<title>SewaKasir - Aplikasi Kasir & Manajemen Usaha Rental</title>', false)
+            ->assertSee('<meta property="og:site_name" content="SewaKasir">', false)
+            ->assertSee('SewaKasir')
+            ->assertSee('Time2Shine')
+            ->assertSee('Booking &amp; Pengembalian', false)
+            ->assertSee('Denda Keterlambatan Otomatis')
+            ->assertSee('Inventori Multi-Cabang')
+            ->assertSee('Peran Owner &amp; Kasir', false)
+            ->assertSee('Cetak Struk Termal Bluetooth')
+            ->assertSee('Transparansi Data Google Sign-In')
+            ->assertSee('Nama')
+            ->assertSee('Alamat email')
+            ->assertSee('Foto profil')
+            ->assertSee('HTTPS')
+            ->assertSee('tidak menjual data pengguna kepada pihak ketiga')
+            ->assertSee('href="https://sewakasir.online/privacy-policy"', false);
+    }
+
     public function test_account_deletion_blocks_sole_owner_of_active_business(): void
     {
         $owner = User::create([
