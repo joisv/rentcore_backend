@@ -82,23 +82,25 @@ class AuthController extends Controller
             'device_name' => 'nullable|string',
         ]);
 
-        $clientId = config('services.google.client_id');
+        $clientId = trim((string) config('services.google.client_id', ''));
         $idToken = $request->id_token;
         $googleUser = null;
 
         // Verify with Google API Client if real token
-        if (!empty($clientId)) {
+        if ($clientId !== '') {
             try {
                 $client = new \Google_Client(['client_id' => $clientId]);
                 $payload = $client->verifyIdToken($idToken);
-                if ($payload) {
-                    $aud = $payload['aud'] ?? '';
-                    $iss = $payload['iss'] ?? '';
-                    $exp = $payload['exp'] ?? 0;
+                if (!is_array($payload)) {
+                    \Illuminate\Support\Facades\Log::warning('Google ID Token verification returned false (invalid signature, expired, or aud mismatch).');
+                } else {
+                    $aud = (string) ($payload['aud'] ?? '');
+                    $iss = (string) ($payload['iss'] ?? '');
+                    $exp = (int) ($payload['exp'] ?? 0);
 
                     // Verify audience matches configured Google Client ID, issuer is valid, and token is not expired
                     if ($aud === $clientId &&
-                        in_array($iss, ['accounts.google.com', 'https://accounts.google.com']) &&
+                        in_array($iss, ['accounts.google.com', 'https://accounts.google.com'], true) &&
                         $exp > time() &&
                         !empty($payload['sub']) &&
                         !empty($payload['email'])
@@ -110,6 +112,14 @@ class AuthController extends Controller
                             'avatar' => $payload['picture'] ?? null,
                             'email_verified' => ($payload['email_verified'] ?? false) === true,
                         ];
+                    } else {
+                        \Illuminate\Support\Facades\Log::warning('Google ID Token claim validation failed.', [
+                            'aud_match' => $aud === $clientId,
+                            'iss_valid' => in_array($iss, ['accounts.google.com', 'https://accounts.google.com'], true),
+                            'expired' => $exp <= time(),
+                            'has_sub' => !empty($payload['sub']),
+                            'has_email' => !empty($payload['email']),
+                        ]);
                     }
                 }
             } catch (\Throwable $e) {
@@ -130,7 +140,7 @@ class AuthController extends Controller
         }
 
         if (!$googleUser) {
-            if (empty($clientId) && !app()->environment('testing')) {
+            if ($clientId === '' && !app()->environment('testing')) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Konfigurasi Google Client ID belum diatur di server backend (.env GOOGLE_CLIENT_ID).',

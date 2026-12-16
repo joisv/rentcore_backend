@@ -171,6 +171,32 @@ class MultiTenantIsolationTest extends TestCase
             ->assertJsonPath('code', 'INVALID_GOOGLE_TOKEN');
     }
 
+    public function test_google_sign_in_trims_client_id_and_logs_verification_failure(): void
+    {
+        config(['services.google.client_id' => '  285736278913-test.apps.googleusercontent.com  ']);
+        \Illuminate\Support\Facades\Log::shouldReceive('warning')->once();
+
+        $response = $this->postJson('/api/v1/auth/google', [
+            'id_token' => 'forged_invalid_token',
+        ]);
+
+        $response->assertStatus(401)
+            ->assertJsonPath('code', 'INVALID_GOOGLE_TOKEN');
+    }
+
+    public function test_google_sign_in_treats_whitespace_client_id_as_empty(): void
+    {
+        config(['services.google.client_id' => '   ']);
+        \Illuminate\Support\Facades\Log::shouldReceive('warning')->never();
+
+        $response = $this->postJson('/api/v1/auth/google', [
+            'id_token' => 'forged_invalid_token',
+        ]);
+
+        $response->assertStatus(401)
+            ->assertJsonPath('code', 'INVALID_GOOGLE_TOKEN');
+    }
+
     public function test_google_sign_in_rejects_email_collision_with_existing_password_account(): void
     {
         // Existing user registered with password
