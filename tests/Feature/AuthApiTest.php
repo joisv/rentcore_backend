@@ -231,4 +231,101 @@ class AuthApiTest extends TestCase
         $user->refresh();
         $this->assertTrue(Hash::check('newerSecretPass456', $user->password));
     }
+
+    public function test_google_sign_in_returns_google_id_and_assigned_non_first_affiliate_branch(): void
+    {
+        $owner = User::create([
+            'name' => 'Owner Multi Branch',
+            'email' => 'owner.multi@rentcore.id',
+            'password' => Hash::make('password123'),
+            'role' => 'owner',
+            'is_active' => true,
+        ]);
+
+        $business = \App\Models\Business::create([
+            'name' => 'SewaKasir Multi',
+            'slug' => 'sewakasir-multi',
+            'owner_id' => $owner->id,
+            'is_active' => true,
+        ]);
+
+        $centralBranch = Affiliate::create([
+            'business_id' => $business->id,
+            'code' => 'PST',
+            'name' => 'Cabang Pusat',
+            'slug' => 'cabang-pusat',
+            'city' => 'Jakarta',
+            'is_central' => true,
+        ]);
+
+        $secondBranch = Affiliate::create([
+            'business_id' => $business->id,
+            'code' => 'SBY',
+            'name' => 'Cabang Surabaya',
+            'slug' => 'cabang-surabaya',
+            'city' => 'Surabaya',
+            'is_central' => false,
+        ]);
+
+        $email = 'staff.sby@rentcore.id';
+        $expectedGoogleId = 'google_sub_' . md5($email);
+        $staff = User::create([
+            'name' => 'Kasir Surabaya',
+            'email' => $email,
+            'google_id' => $expectedGoogleId,
+            'password' => null,
+            'role' => 'staff',
+            'affiliate_id' => $secondBranch->id,
+            'is_active' => true,
+        ]);
+
+        $member = \App\Models\BusinessMember::create([
+            'business_id' => $business->id,
+            'user_id' => $staff->id,
+            'role' => 'staff',
+            'is_active' => true,
+        ]);
+
+        \App\Models\BranchMember::create([
+            'business_member_id' => $member->id,
+            'affiliate_id' => $centralBranch->id,
+        ]);
+        \App\Models\BranchMember::create([
+            'business_member_id' => $member->id,
+            'affiliate_id' => $secondBranch->id,
+        ]);
+
+        $response = $this->postJson('/api/v1/auth/google', [
+            'id_token' => 'dev_token_staff_sby',
+            'email' => $email,
+            'name' => 'Kasir Surabaya',
+        ]);
+
+        $response->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.user.google_id', $expectedGoogleId)
+            ->assertJsonPath('data.user.affiliate_id', $secondBranch->id)
+            ->assertJsonPath('data.user.affiliate.id', $secondBranch->id)
+            ->assertJsonPath('data.user.affiliate.code', 'SBY')
+            ->assertJsonPath('data.user.affiliate.name', 'Cabang Surabaya')
+            ->assertJsonPath('data.user.affiliate.city', 'Surabaya')
+            ->assertJsonPath('data.user.affiliate.is_central', false);
+    }
+
+    public function test_logout_succeeds_with_transient_sanctum_token(): void
+    {
+        $user = User::create([
+            'name' => 'Transient Auth User',
+            'email' => 'transient@rentcore.id',
+            'password' => Hash::make('password123'),
+            'role' => 'staff',
+            'is_active' => true,
+        ]);
+
+        \Laravel\Sanctum\Sanctum::actingAs($user);
+
+        $this->postJson('/api/v1/auth/logout')
+            ->assertStatus(200)
+            ->assertJson(['success' => true]);
+    }
 }

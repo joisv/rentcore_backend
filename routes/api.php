@@ -38,7 +38,6 @@ Route::prefix('v1')->group(function () {
     Route::middleware('throttle:auth')->group(function () {
         Route::post('/auth/login', [AuthController::class, 'login']);
         Route::post('/auth/google', [AuthController::class, 'googleSignIn']);
-        Route::post('/auth/google-sign-in', [AuthController::class, 'googleSignIn']);
     });
 
     // --- Protected Routes (Sanctum Authenticated) ---

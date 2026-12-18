@@ -74,7 +74,7 @@ Paginated list endpoints return Laravel pagination inside `data` (`data`, `curre
 
 ### Public & Auth
 - `GET /app-config` — App version/maintenance gate.
-- `POST /auth/login`, `POST /auth/google` (alias `/auth/google-sign-in`), `POST /auth/logout`, `GET /auth/me`, `PUT /auth/profile`, `PUT /auth/password`, `POST /auth/walkthrough-completed`.
+- `POST /auth/login`, `POST /auth/google`, `POST /auth/logout`, `GET /auth/me`, `PUT /auth/profile`, `PUT /auth/password`, `POST /auth/walkthrough-completed`.
 
 ### Businesses, Branches, Members & Rules
 - `GET /businesses`, `POST /businesses`, `GET /businesses/{id}` (auth-only, non-tenant-scoped).

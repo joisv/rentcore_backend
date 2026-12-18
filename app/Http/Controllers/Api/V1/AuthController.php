@@ -90,6 +90,13 @@ class AuthController extends Controller
         if ($clientId !== '') {
             try {
                 $client = new \Google_Client(['client_id' => $clientId]);
+                $jwksCachePath = storage_path('framework/cache/google_jwks');
+                if (
+                    (is_dir($jwksCachePath) || @mkdir($jwksCachePath, 0755, true) || is_dir($jwksCachePath)) &&
+                    is_writable($jwksCachePath)
+                ) {
+                    $client->setCache(new \Google\Auth\Cache\FileSystemCacheItemPool($jwksCachePath));
+                }
                 $payload = $client->verifyIdToken($idToken);
                 if (!is_array($payload)) {
                     \Illuminate\Support\Facades\Log::warning('Google ID Token verification returned false (invalid signature, expired, or aud mismatch).');
@@ -219,6 +226,7 @@ class AuthController extends Controller
             ], 403);
         }
 
+        $user->load('affiliate');
         $deviceName = $request->device_name ?? 'SewaKasir Mobile Terminal (Google)';
         $token = $user->createToken($deviceName)->plainTextToken;
 
@@ -233,12 +241,21 @@ class AuthController extends Controller
                     'id' => $user->id,
                     'name' => $user->name,
                     'email' => $user->email,
+                    'google_id' => $user->google_id,
                     'avatar_url' => $user->avatar_url,
                     'phone' => $user->phone,
                     'role' => $user->role,
                     'is_platform_admin' => (bool) $user->is_platform_admin,
                     'has_password' => !empty($user->password),
                     'has_completed_walkthrough_v1' => (bool) ($user->has_completed_walkthrough_v1 ?? false),
+                    'affiliate_id' => $user->affiliate_id,
+                    'affiliate' => $user->affiliate ? [
+                        'id' => $user->affiliate->id,
+                        'code' => $user->affiliate->code,
+                        'name' => $user->affiliate->name,
+                        'city' => $user->affiliate->city,
+                        'is_central' => $user->affiliate->is_central,
+                    ] : null,
                 ],
                 'businesses' => $businesses,
             ],
@@ -268,7 +285,10 @@ class AuthController extends Controller
      */
     public function logout(Request $request): JsonResponse
     {
-        $request->user()->currentAccessToken()->delete();
+        $token = $request->user()?->currentAccessToken();
+        if ($token instanceof \Laravel\Sanctum\PersonalAccessToken) {
+            $token->delete();
+        }
 
         return response()->json([
             'success' => true,
